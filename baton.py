@@ -75,6 +75,9 @@ SHA40 = re.compile(r"^[0-9a-f]{40}$")
 DIGEST = re.compile(r"^(sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128})$")
 SEQREF = re.compile(r"^#?(\d+)$")
 NAME = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+#: #55: how bad a defect is, or how urgent a request. P0 is the worst. Only these acts take it.
+SEVERITIES = ("P0", "P1", "P2", "P3")
+SEVERITY_ACTS = {"FINDING", "REQUEST"}
 
 
 class BatonError(Exception):
@@ -391,6 +394,12 @@ def validate(e, entries):
         if c.setdefault("role", role) != role:
             raise BatonError(f"--abandon {c['from']}.{c['k']}: role is derived ({role}), "
                              f"not {c['role']}")
+    if "severity" in e:
+        if act not in SEVERITY_ACTS:
+            raise BatonError(f"--severity is for {' and '.join(sorted(SEVERITY_ACTS))}, "
+                             f"not {act}")
+        if e["severity"] not in SEVERITIES:
+            raise BatonError(f"--severity must be one of {', '.join(SEVERITIES)} (P0 worst)")
     if ref.get("digest") and not DIGEST.match(ref["digest"]):
         raise BatonError("--digest must be lowercase sha256:<64 hex> or sha512:<128 hex>")
     if act in ("GO", "FINDING"):
@@ -643,6 +652,8 @@ def render(e, sup=None, brief=False, entries=None):
     sup = sup or {}
     ref, ev, g = e.get("ref", {}), e.get("evidence", {}), e.get("guard", {})
     head = f"#{e['seq']} {e['ts'][11:16]}Z {e['from']}→{','.join(e['to'])} {e['act']}"
+    if e.get("severity"):
+        head += f" [{e['severity']}]"
     if e.get("re"):
         head += f" re#{e['re']}"
     if e.get("subject"):
@@ -761,18 +772,33 @@ def _closed_by(entries, poster_ok):
     return closed
 
 
+def severity_of(req, entries):
+    """A REQUEST's severity (#55): its own, else that of the FINDING it answers ("fix #12")."""
+    if req.get("severity"):
+        return req["severity"]
+    target = next((x for x in entries if x["seq"] == req.get("re")), None)
+    return (target or {}).get("severity") if (target or {}).get("act") == "FINDING" else None
+
+
+def by_severity(reqs, entries):
+    """P0 first, then P1..P3, then unrated; ledger order within each. Stable, so a ledger
+    with no severities lists exactly as before."""
+    rank = {p: i for i, p in enumerate(SEVERITIES)}
+    return sorted(reqs, key=lambda e: rank.get(severity_of(e, entries), len(SEVERITIES)))
+
+
 def open_requests(who, entries):
     """REQUESTs addressed to ``who`` that ``who`` has not closed (what ``who`` owes)."""
     closed = _closed_by(entries, lambda e: e["from"] == who)
-    return [e for e in entries if e["act"] == "REQUEST" and addressed_to(e, who)
-            and e["from"] != who and e["seq"] not in closed]
+    return by_severity([e for e in entries if e["act"] == "REQUEST" and addressed_to(e, who)
+                        and e["from"] != who and e["seq"] not in closed], entries)
 
 
 def waiting_requests(who, entries):
     """``who``'s own REQUESTs that nobody else has closed (what ``who`` is waiting on)."""
     closed = _closed_by(entries, lambda e: e["from"] != who)
-    return [e for e in entries if e["act"] == "REQUEST" and e["from"] == who
-            and e["seq"] not in closed]
+    return by_severity([e for e in entries if e["act"] == "REQUEST" and e["from"] == who
+                        and e["seq"] not in closed], entries)
 
 
 def request_status(req, entries, now=None):
@@ -1024,6 +1050,8 @@ def cmd_post(a):
     }
     if a.re:
         e["re"] = a.re
+    if a.severity:
+        e["severity"] = a.severity.strip().upper()
     if a.subject:
         e["subject"] = a.subject
     if text:
@@ -1380,6 +1408,8 @@ def main(argv=None):
     s.add_argument("--act", required=True, help=", ".join(ACTS))
     s.add_argument("--re", type=int)
     s.add_argument("--subject")
+    s.add_argument("--severity", metavar="P0..P3",
+                   help="FINDING or REQUEST: P0 (worst) to P3; open/waiting list by it (#55)")
     s.add_argument("--text", help="message text, or - to read stdin")
     s.add_argument("--sha")
     s.add_argument("--base", help="GO: the full SHA the reviewed diff starts from (#48); "

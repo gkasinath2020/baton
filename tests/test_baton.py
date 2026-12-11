@@ -1511,3 +1511,40 @@ class SmallFixes49(BatonCase):
         r = self.run_b("read", "--as", "assay", "--bell",
                        f"baton 1 {self.ledger()[0]['hash'][:16]}")
         self.assertNotIn("warning", r.stderr)
+
+
+class Severity(BatonCase):
+    """#55: FINDING/REQUEST severity, and open/waiting list the worst first."""
+
+    def req(self, text, *extra):
+        self.post("--as", "forge", "--to", "assay", "--act", "REQUEST", "--text", text, *extra)
+
+    def test_open_and_waiting_list_the_worst_first_then_ledger_order(self):
+        self.req("cosmetic", "--severity", "P3")
+        self.req("unrated")
+        self.req("outage", "--severity", "p0")
+        self.req("timeout", "--severity", "P1")
+        self.req("also p1", "--severity", "P1")
+        want = ["outage", "timeout", "also p1", "cosmetic", "unrated"]
+        for cmd, who in (("open", "assay"), ("waiting", "forge")):
+            out = self.run_b(cmd, "--as", who).stdout
+            pos = [out.index(t) for t in want]
+            self.assertEqual(pos, sorted(pos), (cmd, out))
+        self.assertIn("REQUEST [P0]", self.run_b("show", "3").stdout)
+
+    def test_a_request_answering_a_rated_finding_inherits_its_severity(self):
+        self.post("--as", "assay", "--to", "forge", "--act", "REQUEST", "--text", "unrated")
+        self.post("--as", "assay", "--to", "forge", "--act", "FINDING", "--result", "500s",
+                  "--checked", "logs", "--not-checked", "db", "--severity", "P0")
+        self.post("--as", "assay", "--to", "forge", "--act", "REQUEST", "--re", "2",
+                  "--text", "fix it")
+        out = self.run_b("open", "--as", "forge").stdout
+        self.assertTrue(out.startswith("#3"), out)
+
+    def test_severity_is_refused_on_other_acts_and_bad_values(self):
+        r = self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "x",
+                      "--severity", "P1", ok=False)
+        self.assertIn("--severity is for FINDING and REQUEST", r.stderr)
+        r = self.post("--as", "forge", "--to", "assay", "--act", "REQUEST", "--text", "x",
+                      "--severity", "P9", ok=False)
+        self.assertIn("P0, P1, P2, P3", r.stderr)

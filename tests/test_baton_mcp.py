@@ -332,6 +332,17 @@ class PostSlice(McpCase):
         self.assertIn("--post", res["content"][0]["text"])
         self.assertEqual(self.entries(), [])
 
+    def test_an_app_finding_carries_a_severity(self):
+        # #55: an app may rate its FINDING, and the rating is checked like the CLI's.
+        res = self.call("baton_post", {"to": ["builder"], "act": "FINDING", "result": "slow",
+                                       "checked": ["a"], "not_checked": ["b"],
+                                       "severity": "P1"}, post=True)
+        self.assertFalse(res["isError"], res)
+        self.assertEqual(self.entries()[-1]["severity"], "P1")
+        res = self.call("baton_post", {"to": ["builder"], "act": "INFORM", "text": "x",
+                                       "severity": "P1"}, post=True)
+        self.assertTrue(res["isError"])
+
     def test_an_app_post_rings_with_the_hash_too(self):
         # #3 S2: the doorbell an app hands its agent carries the head hash.
         res = self.call("baton_post", {"to": ["builder"], "act": "INFORM", "text": "hi"},

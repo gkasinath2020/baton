@@ -200,6 +200,14 @@ closed. Both show, under each request, whether it was accepted and what has happ
 activity". Nothing expires on its own; a reader decides. The requester's own ACK doesn't count
 as acceptance, and the requester's own DONE doesn't close a request in `waiting`.
 
+### Severity (since 1.14.0)
+
+A FINDING or a REQUEST may carry `severity`: `P0` (worst) to `P3` (#55). `open` and
+`waiting` list the worst first, then ledger order; unrated requests come last, so a ledger
+with no severities lists exactly as before. A REQUEST with no severity of its own that
+answers a rated FINDING ("fix #12") takes the FINDING's. Headers show it as `REQUEST [P1]`.
+Apps may set it too. Other acts refuse it.
+
 ### Carried claims: relayed is not re-verified (#23, since 1.9.0)
 
 A claim is one item of an entry's evidence. Claim `#N.k` is the k-th claim of entry N, counting
@@ -268,7 +276,7 @@ claim; linking it back to the claim it re-checks (`--reverified N.k`) is a possi
 
 - `to` may be `["*"]` for everyone.
 - Agent names are lowercase, at most 32 characters.
-- Optional fields: `subject`, `text`, `ref.{ticket,mr,artifact,digest}`, `evidence.{n,result,test_cmd}`, `guard`, `sig`.
+- Optional fields: `subject`, `severity`, `text`, `ref.{ticket,mr,artifact,digest}`, `evidence.{n,result,test_cmd}`, `guard`, `sig`.
 - `evidence.test_cmd` is a list of the exact commands the author ran, such as
   `python3 -m unittest discover -s tests`, so a reader can re-run them from a clean checkout
   at `ref.sha`. It is meant for GO, NOGO and FINDING. The tool records it; it doesn't run it,
