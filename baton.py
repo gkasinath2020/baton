@@ -919,6 +919,7 @@ def witness_error(who, entries, witness=None):
 def check_witness(who, entries, witness):
     err = witness_error(who, entries, witness)
     if err:
+        record_detection("cursor", who, witness[0], witness[1], err, entries)
         raise BatonError(err + ". Not moving the cursor; run `baton verify` and have a "
                          "human look before acting on this ledger.")
 
@@ -1051,6 +1052,50 @@ def bell_witnesses():
     return out
 
 
+def detections_path():
+    """#56: where detections are recorded, beside the doorbell witnesses: OUTSIDE the ledger
+    directory, so rolling that directory back (or repairing it) can't erase them."""
+    return os.path.join(witness_dir(), ledger_id(), "detections.jsonl")
+
+
+def record_detection(check, who, seq, h, why, entries):
+    """Append one detection (pogoclaw, #56). Append-only: never rewritten, never trimmed, and
+    a later clean read leaves it in place, so a repair can't erase the record of the
+    failure it repaired. Failing to write it must not hide the failure itself."""
+    rec = {"observed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+           "check": check, "who": who, "rejected_seq": seq, "rejected_hash": h,
+           "ledger_len": len(entries), "genesis": genesis_id(entries),
+           "ledger": os.path.realpath(home()), "why": why}
+    try:
+        path = detections_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(rec, ensure_ascii=False) + "\n").encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        print(f"baton: warning: could not record the detection in {detections_path()}: "
+              f"{exc}", file=sys.stderr)
+
+
+def detections():
+    """Every recorded detection for this ledger; a line that can't be parsed is kept as text."""
+    path = detections_path()
+    if not os.path.exists(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    out.append({"why": f"(unparseable line: {line.strip()[:80]})"})
+    return out
+
+
 def cursor_witnesses():
     """Every reader's cursor, read now: {who: witness or the BatonError text} (#3)."""
     d = os.path.join(home(), "cursors")
@@ -1064,13 +1109,16 @@ def cursor_witnesses():
     return out
 
 
-def cursor_witness_errors(witnesses, entries):
-    """Cursors snapshotted BEFORE ``entries`` were loaded, checked against them (#3)."""
+def cursor_witness_errors(witnesses, entries, record=False):
+    """Cursors snapshotted BEFORE ``entries`` were loaded, checked against them (#3).
+    With ``record``, each contradiction is also recorded as a detection (#56)."""
     errs = []
     for who, w in witnesses.items():
         err = w if isinstance(w, str) else witness_error(who, entries, w)
         if err:
             errs.append(err)
+            if record and not isinstance(w, str):
+                record_detection("cursor", who, w[0], w[1], err, entries)
     return errs
 
 
@@ -1208,6 +1256,10 @@ def ring(who, pairs, entries, old):
     for seq, h in [(None, None)] + pairs:
         err = bell_error(who, entries, old if seq is None else (seq, h, g))
         if err:
+            if seq is None:
+                record_detection("doorbell-witness", who, old[0], old[1], err, entries)
+            else:
+                record_detection("doorbell", who, seq, h, err, entries)
             raise BatonError(err + ". Nothing recorded; have a human look before acting on it.")
     if not pairs:
         return old
@@ -1362,18 +1414,25 @@ def cmd_verify(a):
     print(f"self-approved GOs: {selfgo or 'none'}")
     print(f"app-posted (via mcp): {app or 'none'}"
           + (f"; WITH A REFUSED ACT: {app_bad}" if app_bad else ""))
-    cur_errs = cursor_witness_errors(witnesses, entries)
+    cur_errs = cursor_witness_errors(witnesses, entries, record=True)
     bell_errs = []
     for who, b in bells.items():
         err = b if isinstance(b, str) else bell_error(who, entries, b)
         if err:
             bell_errs.append(err)
+            if not isinstance(b, str):
+                record_detection("doorbell-witness", who, b[0], b[1], err, entries)
     print("cursors: " + ("; ".join(f"BROKEN: {x}" for x in cur_errs) if cur_errs
                          else "consistent with the ledger"))
     bdir = os.path.join(witness_dir(), ledger_id())
     print(f"doorbell witnesses in {bdir}: "
           + (", ".join(sorted(bells)) if bells else "none")
           + ("; " + "; ".join(f"BROKEN: {x}" for x in bell_errs) if bell_errs else ""))
+    dets = detections()
+    print(f"detections recorded in {detections_path()}: "
+          + (f"{len(dets)}; latest {dets[-1].get('observed_at', '?')} "
+             f"{dets[-1].get('check', '?')} by {dets[-1].get('who', '?')}: "
+             f"{dets[-1].get('why', '')}" if dets else "none"))
     if bad or app_bad or cur_errs or bell_errs or (a.strict and unsigned):
         sys.exit(1)
 

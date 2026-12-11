@@ -193,7 +193,13 @@ genesis hash. Later `read` and `verify` refuse if:
 
 A doorbell pasted without its hash (`baton 12`) still works but witnesses nothing, and
 `read` warns. `baton bell N` (no `--as`) reprints the exact doorbell for an existing entry,
-so a re-sent doorbell isn't retyped (#49). A witness never moves backwards. A malformed witness file is an error, never a fresh start. A
+so a re-sent doorbell isn't retyped (#49). Every detection is recorded (#56, design and acceptance test by pogoclaw). When `read`,
+`bell` or `verify` finds a cursor or doorbell witness contradicting the ledger, it appends
+`{observed_at, check, who, rejected_seq, rejected_hash, ledger_len, genesis, ledger, why}` to
+`detections.jsonl` beside the doorbell witnesses, outside the ledger directory. The file is
+append-only and is never trimmed, so a repair and a later clean read leave the record of the
+failure in place. `verify` prints how many there are and the latest; past detections don't
+fail it, current contradictions do. A witness never moves backwards. A malformed witness file is an error, never a fresh start. A
 doorbell listing several entries (`baton 12, 13 <hash> <hash>`) is checked in full, and
 nothing is recorded if any part fails.
 

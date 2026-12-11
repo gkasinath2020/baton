@@ -1710,3 +1710,52 @@ class RelayedPrincipal(BatonCase):
         r = self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "x",
                       "--principal", "gk", ok=False)
         self.assertIn("go together", r.stderr)
+
+
+class Detections(BatonCase):
+    """#56 (pogoclaw's acceptance test): a witness detection is recorded outside the ledger,
+    and survives the repair."""
+
+    def det_file(self):
+        root = self.env["BATON_WITNESS"]
+        (lid,) = os.listdir(root)
+        return os.path.join(root, lid, "detections.jsonl")
+
+    def dets(self):
+        with open(self.det_file()) as f:
+            return [json.loads(x) for x in f if x.strip()]
+
+    def test_truncation_is_recorded_and_the_record_survives_repair(self):
+        for t in ("a", "b", "c"):
+            self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", t)
+        self.run_b("read", "--as", "assay")
+        full = self.ledger()
+        self.write_ledger(full[:2])                      # induce truncation
+        r = self.run_b("read", "--as", "assay", ok=False)
+        self.assertIn("truncated", r.stderr)
+        self.assertEqual(self.run_b("verify", ok=False).returncode, 1)
+        d = self.dets()
+        self.assertEqual({x["check"] for x in d}, {"cursor"})
+        self.assertTrue(all(x["rejected_seq"] == 3 and x["rejected_hash"] == full[2]["hash"]
+                            for x in d), d)
+        self.assertEqual(d[0]["ledger_len"], 2)
+        self.write_ledger(full)                          # repair
+        self.run_b("read", "--as", "assay")
+        out = self.run_b("verify").stdout
+        self.assertEqual(len(self.dets()), len(d))       # still there after a clean read
+        self.assertIn(f"detections recorded in {self.det_file()}: {len(d)}", out)
+        self.assertFalse(self.det_file().startswith(self.env["BATON_HOME"]))
+
+    def test_a_bad_doorbell_is_recorded(self):
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "a")
+        self.run_b("read", "--as", "assay", "--bell", "baton 1 " + "0" * 16, ok=False)
+        (d,) = self.dets()
+        self.assertEqual((d["check"], d["rejected_seq"], d["rejected_hash"]),
+                         ("doorbell", 1, "0" * 16))
+
+    def test_a_clean_ledger_records_nothing(self):
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "a")
+        self.run_b("read", "--as", "assay")
+        last = self.run_b("verify").stdout.splitlines()[-1]
+        self.assertTrue(last.startswith("detections recorded in ") and last.endswith(": none"),
+                        last)
