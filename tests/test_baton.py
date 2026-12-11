@@ -1548,3 +1548,36 @@ class Severity(BatonCase):
         r = self.post("--as", "forge", "--to", "assay", "--act", "REQUEST", "--text", "x",
                       "--severity", "P9", ok=False)
         self.assertIn("P0, P1, P2, P3", r.stderr)
+
+
+class Conditions(BatonCase):
+    """#52: GO/NOGO conditions travel with the approval and check-go prints them at OK."""
+
+    def setUp(self):
+        super().setUp()
+        for who in ("forge", "assay"):
+            self.run_b("keygen", "--as", who)
+
+    def go(self, *extra, ok=True):
+        return self.post("--as", "assay", "--to", "forge", "--act", "GO", "--sha", SHA,
+                         "--pipeline", "7", "--checked", "ci", "--not-checked", "prod",
+                         *extra, ok=ok)
+
+    def test_check_go_prints_each_condition_after_ok(self):
+        self.go("--conditions", "roll back on any 5xx", "--conditions", "ping me at steady state")
+        r = self.run_b("check-go", "1", "--sha", SHA)
+        lines = r.stdout.strip().splitlines()
+        self.assertTrue(lines[0].startswith("OK: #1"))
+        self.assertEqual(lines[1:], ["CONDITION from assay: roll back on any 5xx",
+                                     "CONDITION from assay: ping me at steady state"])
+        self.assertIn("CONDITION: roll back on any 5xx", self.run_b("show", "1").stdout)
+
+    def test_a_go_without_conditions_prints_only_ok(self):
+        self.go()
+        self.assertEqual(len(self.run_b("check-go", "1", "--sha", SHA).stdout.strip()
+                             .splitlines()), 1)
+
+    def test_conditions_are_refused_outside_verdicts(self):
+        r = self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "x",
+                      "--conditions", "y", ok=False)
+        self.assertIn("--conditions is for GO and NOGO", r.stderr)

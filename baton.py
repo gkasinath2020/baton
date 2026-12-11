@@ -394,6 +394,8 @@ def validate(e, entries):
         if c.setdefault("role", role) != role:
             raise BatonError(f"--abandon {c['from']}.{c['k']}: role is derived ({role}), "
                              f"not {c['role']}")
+    if e.get("conditions") and act not in VERDICTS:
+        raise BatonError(f"--conditions is for GO and NOGO, not {act}")
     if "severity" in e:
         if act not in SEVERITY_ACTS:
             raise BatonError(f"--severity is for {' and '.join(sorted(SEVERITY_ACTS))}, "
@@ -715,6 +717,8 @@ def render(e, sup=None, brief=False, entries=None):
                      + f": {u['reason']}")
     for c in ev.get("test_cmd", []):
         lines.append(f"  test: {c}")
+    for c in e.get("conditions", []):
+        lines.append(f"  CONDITION: {c}")
     if ev.get("n") or ev.get("result"):
         lines.append(f"  n={ev.get('n', '-')} result: {ev.get('result', '-')}")
     if flagged(g):
@@ -1052,6 +1056,9 @@ def cmd_post(a):
         e["re"] = a.re
     if a.severity:
         e["severity"] = a.severity.strip().upper()
+    conds = [c.strip() for c in a.conditions or [] if c.strip()]
+    if conds:
+        e["conditions"] = conds
     if a.subject:
         e["subject"] = a.subject
     if text:
@@ -1388,6 +1395,9 @@ def cmd_check_go(a):
             "; this GO names no --base, so --remote-head was not compared" if a.remote_head
             else "")
     print(f"OK: #{a.seq} is a signed CLI GO for {a.sha}{note}")
+    go = next(e for e in entries if e["seq"] == a.seq)
+    for c in go.get("conditions", []):  # #52: read at the moment of acting, not later
+        print(f"CONDITION from {go['from']}: {c}")
 
 
 def main(argv=None):
@@ -1431,6 +1441,9 @@ def main(argv=None):
     s.add_argument("--unavailable", action="append", metavar="'N.k REASON'",
                    help="you tried to re-verify claim N.k in this run and couldn't, and why "
                         "(#23); repeatable")
+    s.add_argument("--conditions", action="append", metavar="TEXT",
+                   help="GO/NOGO: a condition for whoever acts on it, e.g. 'roll back on any "
+                        "5xx'; check-go prints it next to OK (#52); repeatable")
     s.add_argument("--n", type=int)
     s.add_argument("--result")
     s.add_argument("--test-cmd", dest="test_cmd", action="append",

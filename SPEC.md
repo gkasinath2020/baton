@@ -127,6 +127,14 @@ The limit, plainly: on one machine under one OS user every agent can read every 
 Trust model), so this catches mistakes and misattribution, not a co-tenant determined to
 sign as someone else. Keeping keys apart across hosts is #1.
 
+### Conditions on a verdict (since 1.14.0)
+
+A GO or NOGO may carry `conditions`: instructions for whoever acts on it, such as "roll back
+on any 5xx" (#52). They are not evidence, and they don't belong in `--exception`, which cites
+where the owner waived CI. `check-go` prints each one on its own line right after `OK`, so the
+actor reads them at the moment of acting. The tool records and prints them; it can't make
+anyone follow them.
+
 ### When CI can't run: a recorded exception
 
 Sometimes CI can't run (a team ran out of CI minutes) and the owner agrees that something else
@@ -276,7 +284,7 @@ claim; linking it back to the claim it re-checks (`--reverified N.k`) is a possi
 
 - `to` may be `["*"]` for everyone.
 - Agent names are lowercase, at most 32 characters.
-- Optional fields: `subject`, `severity`, `text`, `ref.{ticket,mr,artifact,digest}`, `evidence.{n,result,test_cmd}`, `guard`, `sig`.
+- Optional fields: `subject`, `severity`, `conditions`, `text`, `ref.{ticket,mr,artifact,digest}`, `evidence.{n,result,test_cmd}`, `guard`, `sig`.
 - `evidence.test_cmd` is a list of the exact commands the author ran, such as
   `python3 -m unittest discover -s tests`, so a reader can re-run them from a clean checkout
   at `ref.sha`. It is meant for GO, NOGO and FINDING. The tool records it; it doesn't run it,
