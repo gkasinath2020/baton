@@ -231,6 +231,20 @@ closes it (DONE, DECLINE, GO or NOGO), or declares `blocked_on` again: `--blocke
 clears it (a relayed answer), and a new list becomes the open item. Nothing expires. Names
 aren't checked against keys, because a human principal often has none.
 
+### Relayed human instructions (since 1.14.0)
+
+"The principal told me X" is one agent's claim, but in prose it reads like authorisation
+(#53). An entry that relays a human's words says so in a typed field:
+`--principal gk --principal-said "<verbatim words>" [--heard-by <agent>]`, stored as
+`principal: {name, said, heard_by}` (`heard_by` defaults to the poster). Every view renders it
+apart from the agent's own claims, as `RELAYED, not signed by gk: ...`, and `read --brief`
+marks the line `[relays gk]`.
+
+`check-go` still decides on the same rules, but prints a `WARNING:` line after `OK` when the
+GO's authority is relayed words: the GO itself carries `principal`, or its `--exception` entry
+carries `principal` and wasn't posted by that principal. Two agents holding different relayed
+versions of one decision should ask the human to post it, or to answer in the thread.
+
 ### Carried claims: relayed is not re-verified (#23, since 1.9.0)
 
 A claim is one item of an entry's evidence. Claim `#N.k` is the k-th claim of entry N, counting
@@ -299,7 +313,7 @@ claim; linking it back to the claim it re-checks (`--reverified N.k`) is a possi
 
 - `to` may be `["*"]` for everyone.
 - Agent names are lowercase, at most 32 characters.
-- Optional fields: `subject`, `severity`, `blocked_on`, `conditions`, `text`, `ref.{ticket,mr,artifact,digest}`, `evidence.{n,result,test_cmd}`, `guard`, `sig`.
+- Optional fields: `subject`, `severity`, `principal`, `blocked_on`, `conditions`, `text`, `ref.{ticket,mr,artifact,digest}`, `evidence.{n,result,test_cmd}`, `guard`, `sig`.
 - `evidence.test_cmd` is a list of the exact commands the author ran, such as
   `python3 -m unittest discover -s tests`, so a reader can re-run them from a clean checkout
   at `ref.sha`. It is meant for GO, NOGO and FINDING. The tool records it; it doesn't run it,

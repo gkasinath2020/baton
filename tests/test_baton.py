@@ -1658,3 +1658,55 @@ class Blocked(BatonCase):
         r = self.post("--as", "mira", "--to", "forge", "--act", "REQUEST", "--text", "x",
                       "--blocked-on", "Big Boss", "--allow-unregistered", ok=False)
         self.assertIn("give lowercase names", r.stderr)
+
+
+class RelayedPrincipal(BatonCase):
+    """#53: a relayed human instruction is typed, rendered apart, and check-go warns when it
+    is a GO's only authority."""
+
+    def setUp(self):
+        super().setUp()
+        for who in ("forge", "assay"):
+            self.run_b("keygen", "--as", who)
+
+    def test_relayed_words_render_apart_and_default_heard_by_to_the_poster(self):
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "per gk",
+                  "--principal", "gk", "--principal-said", "ship without CI tonight")
+        e = self.ledger()[-1]
+        self.assertEqual(e["principal"], {"name": "gk", "said": "ship without CI tonight",
+                                          "heard_by": "forge"})
+        out = self.run_b("show", "1").stdout
+        self.assertIn('RELAYED, not signed by gk: gk said (heard by forge): '
+                      '"ship without CI tonight"', out)
+        self.assertIn("[relays gk]", self.run_b("read", "--as", "assay", "--brief").stdout)
+
+    def test_check_go_warns_when_the_exception_rests_on_relayed_words(self):
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "waiver",
+                  "--principal", "gk", "--principal-said", "skip CI", "--heard-by", "mira")
+        self.post("--as", "assay", "--to", "forge", "--act", "GO", "--sha", SHA,
+                  "--exception", "1", "--result", "local 5/5", "--checked", "a",
+                  "--not-checked", "b")
+        r = self.run_b("check-go", "2", "--sha", SHA)
+        self.assertTrue(r.stdout.startswith("OK"))
+        self.assertIn("WARNING: its CI exception #1 rests only on gk's words as relayed by "
+                      "mira (posted by forge)", r.stdout)
+
+    def test_no_warning_when_the_principal_posted_it_or_nothing_is_relayed(self):
+        self.post("--as", "gk", "--to", "assay", "--act", "INFORM", "--text", "skip CI",
+                  "--allow-unregistered", "--principal", "gk", "--principal-said", "skip CI")
+        self.post("--as", "assay", "--to", "forge", "--act", "GO", "--sha", SHA,
+                  "--exception", "1", "--result", "local 5/5", "--checked", "a",
+                  "--not-checked", "b")
+        self.assertNotIn("WARNING", self.run_b("check-go", "2", "--sha", SHA).stdout)
+
+    def test_check_go_warns_when_the_go_itself_relays_the_authority(self):
+        self.post("--as", "assay", "--to", "forge", "--act", "GO", "--sha", SHA,
+                  "--pipeline", "3", "--checked", "a", "--not-checked", "b",
+                  "--principal", "gk", "--principal-said", "approve it")
+        self.assertIn("WARNING: this GO cites gk's words as relayed by assay; gk did not "
+                      "sign them", self.run_b("check-go", "1", "--sha", SHA).stdout)
+
+    def test_flags_go_together(self):
+        r = self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "x",
+                      "--principal", "gk", ok=False)
+        self.assertIn("go together", r.stderr)

@@ -394,6 +394,12 @@ def validate(e, entries):
         if c.setdefault("role", role) != role:
             raise BatonError(f"--abandon {c['from']}.{c['k']}: role is derived ({role}), "
                              f"not {c['role']}")
+    pr = e.get("principal")
+    if pr is not None:
+        if not NAME.match(pr.get("name", "")) or not NAME.match(pr.get("heard_by", "")):
+            raise BatonError("--principal and --heard-by must be lowercase names")
+        if not pr.get("said"):
+            raise BatonError("--principal needs --principal-said: the verbatim words")
     for n in e.get("blocked_on", []):
         if not NAME.match(n):
             raise BatonError(f"--blocked-on {n!r}: give lowercase names (or - to clear)")
@@ -696,8 +702,14 @@ def render(e, sup=None, brief=False, entries=None):
             head += "  [has abandoned]"
         if flagged(g):
             head += f"  [guard: {g.get('action')}]"
+        if e.get("principal"):
+            head += f"  [relays {e['principal']['name']}]"
         return head
     lines = [head]
+    pr = e.get("principal")
+    if pr:  # #53: one agent's report of a human's words, never the human's own entry
+        lines.append(f"  RELAYED, not signed by {pr['name']}: {pr['name']} said (heard by "
+                     f"{pr['heard_by']}): \"{pr['said']}\"")
     if e.get("text"):
         lines += ["  " + ln for ln in e["text"].splitlines()]
     if ev.get("checked"):
@@ -1083,6 +1095,12 @@ def cmd_post(a):
         e["re"] = a.re
     if a.severity:
         e["severity"] = a.severity.strip().upper()
+    if a.principal or a.principal_said:
+        if not (a.principal and a.principal_said):
+            raise BatonError("--principal NAME and --principal-said \"<verbatim words>\" go "
+                             "together")
+        e["principal"] = {"name": a.principal.strip(), "said": a.principal_said.strip(),
+                          "heard_by": (a.heard_by or a.as_).strip()}
     if a.blocked_on is not None:
         b = a.blocked_on.strip()
         e["blocked_on"] = [] if b == "-" else [n.strip() for n in b.split(",") if n.strip()]
@@ -1457,6 +1475,23 @@ def cmd_stats(a):
             print(f"  {who}: {_rate(x, n)}")
 
 
+def relayed_authority(go, entries):
+    """#53: warnings when a GO's authority is a principal's words relayed by an agent, which
+    the principal never signed: the GO itself relays them, or its --exception entry does."""
+    out = []
+    pr = go.get("principal")
+    if pr:
+        out.append(f"this GO cites {pr['name']}'s words as relayed by {pr['heard_by']}; "
+                   f"{pr['name']} did not sign them")
+    m = SEQREF.match((go.get("ref") or {}).get("exception", ""))
+    x = next((y for y in entries if m and y["seq"] == int(m.group(1))), None)
+    if x and x.get("principal") and x["from"] != x["principal"]["name"]:
+        out.append(f"its CI exception #{x['seq']} rests only on {x['principal']['name']}'s "
+                   f"words as relayed by {x['principal']['heard_by']} (posted by {x['from']}); "
+                   f"confirm with {x['principal']['name']} before acting")
+    return out
+
+
 def cmd_check_go(a):
     if a.remote_head and not SHA40.match(a.remote_head):
         raise BatonError("--remote-head must be a full 40-hex SHA "
@@ -1477,6 +1512,8 @@ def cmd_check_go(a):
         print(f"NOTE: this GO rests on a CI exception ({go['ref']['exception']}), not a "
               f"pipeline; {_rate(r['exception'], r['total'])} of GOs on this ledger do, last "
               f"{r['recent']}: {_rate(r['recent_exception'], r['recent'])}")
+    for w in relayed_authority(go, entries):
+        print(f"WARNING: {w}")
     for c in go.get("conditions", []):  # #52: read at the moment of acting, not later
         print(f"CONDITION from {go['from']}: {c}")
 
@@ -1522,6 +1559,13 @@ def main(argv=None):
     s.add_argument("--unavailable", action="append", metavar="'N.k REASON'",
                    help="you tried to re-verify claim N.k in this run and couldn't, and why "
                         "(#23); repeatable")
+    s.add_argument("--principal", metavar="NAME",
+                   help="relay a human's instruction: who said it (with --principal-said); "
+                        "rendered apart from your own claims (#53)")
+    s.add_argument("--principal-said", dest="principal_said", metavar="QUOTE",
+                   help="the principal's words, verbatim")
+    s.add_argument("--heard-by", dest="heard_by", metavar="AGENT",
+                   help="who heard them directly (default: you)")
     s.add_argument("--blocked-on", dest="blocked_on", metavar="NAME[,NAME]",
                    help="this waits on a person (often a human); 'baton blocked' lists it until "
                         "they answer in its thread, it is closed, or a reply says "
