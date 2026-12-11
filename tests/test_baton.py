@@ -1581,3 +1581,38 @@ class Conditions(BatonCase):
         r = self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "x",
                       "--conditions", "y", ok=False)
         self.assertIn("--conditions is for GO and NOGO", r.stderr)
+
+
+class ExceptionRate(BatonCase):
+    """#19: how often verdicts carry a CI exception, and a note on check-go when one does."""
+
+    def setUp(self):
+        super().setUp()
+        for who in ("forge", "assay", "mira"):
+            self.run_b("keygen", "--as", who)
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "no CI here")
+
+    def verdict(self, who, act, exception):
+        how = (["--exception", "1", "--result", "local 10/10"] if exception
+               else ["--pipeline", "9"])
+        extra = ["--checked", "x", "--not-checked", "y"] if act == "GO" else ["--text", "no"]
+        self.post("--as", who, "--to", "forge", "--act", act, "--sha", SHA, *how, *extra)
+
+    def test_stats_counts_per_act_recent_window_and_approver(self):
+        self.verdict("assay", "GO", False)
+        self.verdict("assay", "GO", True)
+        self.verdict("mira", "GO", True)
+        self.verdict("mira", "NOGO", False)
+        out = self.run_b("stats", "--window", "2").stdout
+        self.assertIn("GO: 2/3 (67%) with a CI exception; last 2: 2/2 (100%)", out)
+        self.assertIn("  assay: 1/2 (50%)", out)
+        self.assertIn("  mira: 1/1 (100%)", out)
+        self.assertIn("NOGO: 0/1 (0%) with a CI exception", out)
+
+    def test_check_go_notes_an_exception_and_the_rate(self):
+        self.verdict("assay", "GO", False)
+        self.verdict("assay", "GO", True)
+        r = self.run_b("check-go", "3", "--sha", SHA)
+        self.assertIn("NOTE: this GO rests on a CI exception (1)", r.stdout)
+        self.assertIn("1/2 (50%) of GOs", r.stdout)
+        self.assertNotIn("NOTE", self.run_b("check-go", "2", "--sha", SHA).stdout)

@@ -1381,6 +1381,36 @@ def check_go(seq, sha, entries, signer=None, remote_head=None):
     return None
 
 
+def exception_rates(entries, window=20):
+    """#19: how often verdicts rest on a CI exception, per act, overall and over the last
+    ``window`` of that act, and per approver. Read-only; counts what the ledger says."""
+    out = {}
+    for act in sorted(VERDICTS):
+        vs = [e for e in entries if e["act"] == act]
+        exc = lambda xs: sum(1 for e in xs if (e.get("ref") or {}).get("exception"))  # noqa
+        recent = vs[-window:]
+        per = {}
+        for e in vs:
+            n, x = per.get(e["from"], (0, 0))
+            per[e["from"]] = (n + 1, x + bool((e.get("ref") or {}).get("exception")))
+        out[act] = {"total": len(vs), "exception": exc(vs), "recent": len(recent),
+                    "recent_exception": exc(recent), "by": per}
+    return out
+
+
+def _rate(x, n):
+    return f"{x}/{n} ({round(100 * x / n)}%)" if n else "0/0"
+
+
+def cmd_stats(a):
+    entries = load()
+    for act, r in exception_rates(entries, a.window).items():
+        print(f"{act}: {_rate(r['exception'], r['total'])} with a CI exception; "
+              f"last {r['recent']}: {_rate(r['recent_exception'], r['recent'])}")
+        for who, (n, x) in sorted(r["by"].items()):
+            print(f"  {who}: {_rate(x, n)}")
+
+
 def cmd_check_go(a):
     if a.remote_head and not SHA40.match(a.remote_head):
         raise BatonError("--remote-head must be a full 40-hex SHA "
@@ -1396,6 +1426,11 @@ def cmd_check_go(a):
             else "")
     print(f"OK: #{a.seq} is a signed CLI GO for {a.sha}{note}")
     go = next(e for e in entries if e["seq"] == a.seq)
+    if (go.get("ref") or {}).get("exception"):  # #19: make the rate visible at the decision
+        r = exception_rates(entries)["GO"]
+        print(f"NOTE: this GO rests on a CI exception ({go['ref']['exception']}), not a "
+              f"pipeline; {_rate(r['exception'], r['total'])} of GOs on this ledger do, last "
+              f"{r['recent']}: {_rate(r['recent_exception'], r['recent'])}")
     for c in go.get("conditions", []):  # #52: read at the moment of acting, not later
         print(f"CONDITION from {go['from']}: {c}")
 
@@ -1503,6 +1538,11 @@ def main(argv=None):
                    help="the target branch's current head; required when the GO names a "
                         "--base, and must equal it (#48)")
     s.set_defaults(fn=cmd_check_go)
+    s = sub.add_parser("stats", help="how often GOs and NOGOs rest on a CI exception, "
+                       "overall, recently and per approver (#19)")
+    s.add_argument("--window", type=int, default=20, metavar="N",
+                   help="the recent window: the last N of each act (default 20)")
+    s.set_defaults(fn=cmd_stats)
     s = sub.add_parser("verify", help="check the hash chain and every signature")
     s.add_argument("--strict", action="store_true", help="also fail on unsigned entries")
     s.set_defaults(fn=cmd_verify)

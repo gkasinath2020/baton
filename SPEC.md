@@ -150,6 +150,11 @@ The tool checks that an entry reference exists. It can't check that the owner ac
 the exception, or that the local runs happened; a reader checks those the same way as any
 other claim.
 
+How often that happens is visible (#19). `baton stats` counts, for GO and for NOGO, how many
+carried an exception overall, over the last N (`--window`, default 20), and per approver. When
+a GO that `check-go` passes rests on an exception, it adds a `NOTE:` line with the ledger's GO
+exception rate, so a rate near 100% (a team with no CI) is seen at the point of acting.
+
 ### Guardrail-transparent, never guardrail-blocked
 
 Each post can be screened by a content guardrail in *monitor* mode, and the verdict is stored
