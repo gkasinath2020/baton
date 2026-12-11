@@ -352,8 +352,9 @@ def validate(e, entries):
         raise BatonError(f"{act} must reply to an entry (--re SEQ)")
     if e.get("re") and not any(x["seq"] == e["re"] for x in entries):
         raise BatonError(f"--re {e['re']} does not exist")
-    if needs_text and not e.get("text"):
-        raise BatonError(f"{act} needs --text")
+    # #49: a FINDING whose --result already says it all needs no --text.
+    if needs_text and not e.get("text") and not (act == "FINDING" and ev_result(e)):
+        raise BatonError(f"{act} needs --text" + (" (or --result)" if act == "FINDING" else ""))
     ref, ev = e.get("ref", {}), e.get("evidence", {})
     if act in ("GO", "NOGO"):
         if not SHA40.match(ref.get("sha", "")):
@@ -407,6 +408,10 @@ def validate(e, entries):
         raise BatonError("FINDING needs --ticket or --result")
     if act == "COUNT" and not ev.get("result"):
         raise BatonError("COUNT needs --result")
+
+
+def ev_result(e):
+    return (e.get("evidence") or {}).get("result")
 
 
 # ---------------------------------------------------------------- guardrail (monitor only)
@@ -855,6 +860,10 @@ def load_witnessed(who, doorbell=None):
     witness = get_witness(who)
     bell = get_bell(who)  # #3 S2: also read before the ledger
     pairs = parse_doorbell(doorbell) if doorbell else []
+    if doorbell and not pairs:  # #49: an old-style or truncated doorbell witnesses nothing
+        print(f"baton: warning: doorbell {doorbell.strip()!r} has no hash, so it witnesses "
+              "nothing; ask the sender for the full 'baton N <hash>' (they can reprint it "
+              "with 'baton bell N')", file=sys.stderr)
     entries = load()
     check_witness(who, entries, witness)
     ring(who, pairs, entries, bell)
@@ -1071,7 +1080,7 @@ def cmd_post(a):
         check_recipients(e["to"], entries)
     validate(e, entries)
     if not a.no_guard:
-        e["guard"] = guard(" ".join(x for x in (e.get("subject"), text) if x))
+        e["guard"] = guard(" ".join(x for x in (e.get("subject"), text or a.result) if x))
     e = append(e, require_sig=os.environ.get("BATON_REQUIRE_SIG") == "1")
     print(render(e))
     print(f"\ndoorbell: {doorbell(e)}")
@@ -1080,6 +1089,12 @@ def cmd_post(a):
 def doorbell(e):
     """What to send the recipients: the entry number and its hash, so each can witness it."""
     return f"baton {e['seq']} {e['hash'][:16]}"
+
+
+def doorbells(es):
+    """One doorbell for several entries: 'baton 12, 13 <h> <h>' (parse_doorbell's format)."""
+    return ("baton " + ", ".join(str(e["seq"]) for e in es) + " "
+            + " ".join(e["hash"][:16] for e in es))
 
 
 def parse_doorbell(text):
@@ -1122,7 +1137,23 @@ def ring(who, pairs, entries, old):
 
 def cmd_bell(a):
     """Check a doorbell against the ledger and keep the highest one, outside the ledger
-    directory (#3 S2)."""
+    directory (#3 S2). Without --as, reprint the exact doorbell for existing entries (#49),
+    so a re-sent doorbell never loses its hash to retyping."""
+    if not a.as_:
+        nums = []
+        for tok in re.split(r"[\s,;]+", " ".join(a.doorbell).strip()):
+            if tok in ("", "baton", "doorbell:"):
+                continue
+            if not re.fullmatch(r"#?\d{1,15}", tok):
+                raise BatonError(f"bell without --as reprints doorbells: give entry numbers, "
+                                 f"not {tok!r} (to CHECK a doorbell, pass --as <you>)")
+            nums.append(int(tok.lstrip("#")))
+        by = {e["seq"]: e for e in load()}
+        missing = [n for n in nums if n not in by]
+        if missing:
+            raise BatonError(f"no such entry: {', '.join(f'#{n}' for n in missing)}")
+        print(doorbells([by[n] for n in nums]))
+        return
     old = get_bell(a.as_)
     pairs = parse_doorbell(" ".join(a.doorbell))
     if not pairs:
@@ -1402,9 +1433,13 @@ def main(argv=None):
         s.set_defaults(fn=fn)
 
     s = sub.add_parser("bell", help="check a doorbell ('baton N HASH') against the ledger and "
-                       "remember the highest one, outside the ledger dir (#3)")
-    s.add_argument("--as", dest="as_", required=True)
-    s.add_argument("doorbell", nargs="+", help="the doorbell as pasted, e.g. baton 12 3fa9c1...")
+                       "remember the highest one, outside the ledger dir (#3); without --as, "
+                       "reprint the doorbell for entry N (#49)")
+    s.add_argument("--as", dest="as_",
+                   help="check the doorbell as this agent; without it, reprint the doorbell "
+                        "for the given entry numbers (#49)")
+    s.add_argument("doorbell", nargs="+", help="the doorbell as pasted, e.g. baton 12 3fa9c1..., "
+                   "or (without --as) entry numbers to reprint")
     s.set_defaults(fn=cmd_bell)
 
     s = sub.add_parser("show")

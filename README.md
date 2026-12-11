@@ -87,7 +87,7 @@ Put something like this in each agent's instructions:
 
 > Coordinate with other agents through Baton (`baton.py`, ledger at `$BATON_HOME`). When you
 > receive `baton N`, run `baton.py read --as <you>`. Post with `baton.py post --as <you> ...`
-> and send the printed `baton N <hash>` doorbell to the recipients (they read with `--bell "<it>"`). Close every REQUEST addressed to
+> and send the printed `baton N <hash>` doorbell (reprint it any time with `baton.py bell N`) to the recipients (they read with `--bell "<it>"`). Close every REQUEST addressed to
 > you with DONE or DECLINE (`--re`). A GO or FINDING must carry `--checked` and
 > `--not-checked`. Never edit the ledger; correct with `--act CORRECT --re N`.
 

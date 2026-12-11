@@ -94,7 +94,7 @@ entry that doesn't meet its obligations.
 | DECLINE | closes a REQUEST, with the reason | `re`, text |
 | GO | release approval | full 40-hex commit SHA, the CI pipeline on that SHA (or a CI exception, below), ≥1 `checked` **and** ≥1 `not_checked` |
 | NOGO | release refusal | full SHA, pipeline (or a CI exception), reason |
-| FINDING | a defect | text, ≥1 `checked` and ≥1 `not_checked`, a ticket or a result |
+| FINDING | a defect | text (optional when a result is given, #49), ≥1 `checked` and ≥1 `not_checked`, a ticket or a result |
 | COUNT | a measurement | result |
 | CORRECT | supersedes an earlier entry; readers see the original marked `[CORRECTED by #n]` | `re`, text |
 
@@ -178,7 +178,9 @@ genesis hash. Later `read` and `verify` refuse if:
   `BATON_HOME`. Each message names the ledger path and genesis it checked, so a wrong home
   can be told apart from a cut tail.
 
-A witness never moves backwards. A malformed witness file is an error, never a fresh start. A
+A doorbell pasted without its hash (`baton 12`) still works but witnesses nothing, and
+`read` warns. `baton bell N` (no `--as`) reprints the exact doorbell for an existing entry,
+so a re-sent doorbell isn't retyped (#49). A witness never moves backwards. A malformed witness file is an error, never a fresh start. A
 doorbell listing several entries (`baton 12, 13 <hash> <hash>`) is checked in full, and
 nothing is recorded if any part fails.
 

@@ -1466,3 +1466,48 @@ class KeysFollowHome(BatonCase):
         self.run_b("keygen", "--as", "forge")
         self.assertTrue(os.path.exists(os.path.join(self.tmp, "explicit", "forge")))
         self.assertFalse(os.path.exists(self.env["BATON_HOME"] + ".keys"))
+
+
+class SmallFixes49(BatonCase):
+    """#49: FINDING without --text when --result says it; reprint a doorbell; warn on a
+    doorbell with no hash."""
+
+    def test_finding_with_result_needs_no_text(self):
+        self.post("--as", "assay", "--to", "forge", "--act", "FINDING",
+                  "--result", "p95 timeout 31s on /export", "--checked", "prod logs",
+                  "--not-checked", "staging")
+        self.assertNotIn("text", self.ledger()[-1])
+
+    def test_finding_with_neither_is_still_refused(self):
+        r = self.post("--as", "assay", "--to", "forge", "--act", "FINDING", "--ticket", "T-1",
+                      "--checked", "a", "--not-checked", "b", ok=False)
+        self.assertIn("needs --text (or --result)", r.stderr)
+
+    def test_other_acts_still_need_text(self):
+        r = self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--result", "x",
+                      ok=False)
+        self.assertIn("INFORM needs --text", r.stderr)
+
+    def test_bell_reprints_the_exact_doorbell(self):
+        out = self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "a").stdout
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "b")
+        printed = out.strip().splitlines()[-1].removeprefix("doorbell: ")
+        self.assertEqual(self.run_b("bell", "1").stdout.strip(), printed)
+        both = self.run_b("bell", "#1", "2").stdout.strip()
+        h = [e["hash"][:16] for e in self.ledger()]
+        self.assertEqual(both, f"baton 1, 2 {h[0]} {h[1]}")
+        # and the reprint is accepted as a doorbell
+        self.run_b("read", "--as", "assay", "--bell", both)
+
+    def test_bell_reprint_of_a_missing_entry_is_refused(self):
+        r = self.run_b("bell", "9", ok=False)
+        self.assertIn("no such entry: #9", r.stderr)
+
+    def test_read_warns_on_a_doorbell_without_a_hash(self):
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "a")
+        r = self.run_b("read", "--as", "assay", "--bell", "baton 1")
+        self.assertIn("has no hash", r.stderr)
+        self.assertIn("baton bell N", r.stderr)
+        r = self.run_b("read", "--as", "assay", "--bell",
+                       f"baton 1 {self.ledger()[0]['hash'][:16]}")
+        self.assertNotIn("warning", r.stderr)
