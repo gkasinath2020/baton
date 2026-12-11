@@ -34,7 +34,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 VERSION = 1
 GENESIS = "0" * 64

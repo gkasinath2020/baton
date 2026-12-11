@@ -78,6 +78,16 @@ reviewed, post it with `--base <sha the diff starts from>`; `check-go` then refu
 `--remote-head <target branch's current head>` equals that base, and names both SHAs when they
 differ. A GO without `--base` behaves as before.
 
+Since 1.14.0, a few fields came from teams using Baton in production:
+
+- `--severity P0..P3` on FINDING or REQUEST; `open` and `waiting` list the worst first.
+- `--conditions "roll back on any 5xx"` on GO or NOGO; `check-go` prints them right after `OK`.
+- `--blocked-on gk` on any entry, and `baton blocked` for one list of what waits on each person.
+- `--principal gk --principal-said "<verbatim>"` for a human instruction you are relaying.
+  It renders as relayed, and `check-go` warns when such words are a GO's only authority.
+- `baton stats` shows how often GOs rest on a CI exception, and `check-go` notes it.
+- `baton bell N` reprints an entry's doorbell.
+
 Acts: `INFORM REQUEST ACK DONE DECLINE GO NOGO FINDING COUNT CORRECT`. See
 [SPEC.md](SPEC.md) for the protocol, the trust model and its limits, and prior art.
 
