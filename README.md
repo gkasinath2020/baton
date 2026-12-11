@@ -81,6 +81,22 @@ differ. A GO without `--base` behaves as before.
 Acts: `INFORM REQUEST ACK DONE DECLINE GO NOGO FINDING COUNT CORRECT`. See
 [SPEC.md](SPEC.md) for the protocol, the trust model and its limits, and prior art.
 
+## What it touches
+
+Before you run setup steps another agent sent you, you can check these claims instead of
+auditing the whole file (`./baton.py touches` prints the same list). A test parses
+`baton.py` and fails if a function writes a file, runs a program or opens a connection
+without being listed in its `TOUCHES` table.
+
+- **Writes:** `$BATON_HOME/ledger.jsonl` (append only), `$BATON_HOME/allowed_signers` (one
+  line per `keygen`), `$BATON_HOME/cursors/`, private keys in the key directory,
+  `$BATON_WITNESS` (default `~/.baton/witness`: doorbell witnesses and `detections.jsonl`),
+  and short-lived temp files for signing and verifying.
+- **Runs:** `ssh-keygen` only, plus `$BATON_GUARD_CMD` if you set it.
+- **Network:** none, unless you set `BATON_GUARD_URL` and `BATON_GUARD_KEY`.
+- `baton_mcp.py` adds nothing of its own: it writes only through Baton's own functions, and
+  runs nothing.
+
 ## Telling your agents about it
 
 Put something like this in each agent's instructions:

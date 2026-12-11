@@ -1759,3 +1759,55 @@ class Detections(BatonCase):
         last = self.run_b("verify").stdout.splitlines()[-1]
         self.assertTrue(last.startswith("detections recorded in ") and last.endswith(": none"),
                         last)
+
+
+class Touches(BatonCase):
+    """#46: the published 'what this touches' statement matches the code."""
+
+    WRITE = ("os.open", "os.replace", "os.makedirs", "os.remove", "os.unlink", "os.rename",
+             "shutil.", "tempfile.")
+    RUN = ("subprocess.", "os.system", "os.popen", "os.exec", "os.spawn")
+    NET = ("urllib.request.urlopen", "socket.", "http.client.")
+
+    def sites(self, path):
+        import ast
+        with open(path) as f:
+            tree = ast.parse(f.read())
+        found = {"writes": set(), "runs": set(), "network": set()}
+        for fn in ast.walk(tree):
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            for n in ast.walk(fn):
+                if not isinstance(n, ast.Call):
+                    continue
+                f = ast.unparse(n.func)
+                mode = (ast.unparse(n.args[1]) if len(n.args) > 1 else
+                        next((ast.unparse(k.value) for k in n.keywords if k.arg == "mode"), ""))
+                if f.startswith(self.WRITE) or (f == "open" and any(c in mode for c in "wax+")):
+                    found["writes"].add(fn.name)
+                if f.startswith(self.RUN):
+                    found["runs"].add(fn.name)
+                if f.startswith(self.NET):
+                    found["network"].add(fn.name)
+        return found
+
+    def test_every_write_run_and_network_call_in_baton_is_declared(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        found = self.sites(BATON)
+        for kind in ("writes", "runs", "network"):
+            self.assertEqual(found[kind], set(baton.TOUCHES[kind]),
+                             f"{kind}: update TOUCHES in baton.py (and README) to match")
+
+    def test_the_mcp_server_has_none_of_its_own(self):
+        path = os.path.join(ROOT, "baton_mcp.py")
+        self.assertEqual(self.sites(path), {"writes": set(), "runs": set(), "network": set()})
+        with open(path) as f:
+            src = f.read()
+        for mod in ("subprocess", "urllib", "socket", "http.client", "shutil"):
+            self.assertNotIn(f"import {mod}", src)
+
+    def test_touches_prints_the_statement(self):
+        out = self.run_b("touches").stdout
+        for word in ("ssh-keygen", "BATON_GUARD_URL", "ledger.jsonl", "detections.jsonl"):
+            self.assertIn(word, out)

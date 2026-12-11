@@ -80,6 +80,35 @@ SEVERITIES = ("P0", "P1", "P2", "P3")
 SEVERITY_ACTS = {"FINDING", "REQUEST"}
 
 
+#: #46: everything this file touches outside its own process, so a recipient can check a
+#: few claims instead of auditing the code. tests/test_baton.py (Touches) parses this file
+#: and fails if a function writes a file, runs a program or opens a network connection
+#: without being listed here. Printed by ``baton touches``.
+TOUCHES = {
+    "writes": {
+        "append": "$BATON_HOME/ledger.jsonl (append only, under flock)",
+        "keygen": "the private key in the key directory (BATON_KEYS, or <BATON_HOME>.keys, "
+                  "or ~/.baton/keys) and one line appended to $BATON_HOME/allowed_signers",
+        "set_cursor": "$BATON_HOME/cursors/<agent>.json (atomic replace)",
+        "set_bell": "$BATON_WITNESS/<ledger id>/<agent>.json, default ~/.baton/witness",
+        "record_detection": "$BATON_WITNESS/<ledger id>/detections.jsonl (append only)",
+        "sign": "a temporary file holding the entry hash, in a private temp directory",
+        "check_sig": "a temporary file holding the signature, in a private temp directory",
+    },
+    "runs": {
+        "_ssh_keygen": "ssh-keygen (OpenSSH): -t ed25519 to make a key, -Y sign, -Y verify",
+        "guard": "the command in BATON_GUARD_CMD, only if you set it, with the post's text "
+                 "on stdin",
+    },
+    "network": {
+        "guard": "POST to $BATON_GUARD_URL/api/v1/guardrails/check, only if you set "
+                 "BATON_GUARD_URL and BATON_GUARD_KEY; nothing else uses the network",
+    },
+    "reads": "$BATON_HOME (ledger, allowed_signers, cursors), the key directory (only to "
+             "sign), $BATON_WITNESS, and the environment variables BATON_*",
+}
+
+
 class BatonError(Exception):
     pass
 
@@ -1551,6 +1580,19 @@ def relayed_authority(go, entries):
     return out
 
 
+def cmd_touches(a):
+    print("baton.py touches only the following (#46); tests fail if code grows a write, a "
+          "subprocess or a network call that is not listed here.\n")
+    print("Reads: " + TOUCHES["reads"] + "\n")
+    for title, key in (("Writes", "writes"), ("Runs", "runs"), ("Network", "network")):
+        print(title + ":")
+        for fn, what in TOUCHES[key].items():
+            print(f"  - {what}   [{fn}()]")
+        print()
+    print("baton_mcp.py adds none of its own: it writes only through append() and "
+          "set_cursor(), and runs nothing.")
+
+
 def cmd_check_go(a):
     if a.remote_head and not SHA40.match(a.remote_head):
         raise BatonError("--remote-head must be a full 40-hex SHA "
@@ -1694,6 +1736,9 @@ def main(argv=None):
                    help="the target branch's current head; required when the GO names a "
                         "--base, and must equal it (#48)")
     s.set_defaults(fn=cmd_check_go)
+    s = sub.add_parser("touches", help="what this tool reads, writes, runs and connects to "
+                       "(#46)")
+    s.set_defaults(fn=cmd_touches)
     s = sub.add_parser("stats", help="how often GOs and NOGOs rest on a CI exception, "
                        "overall, recently and per approver (#19)")
     s.add_argument("--window", type=int, default=20, metavar="N",
