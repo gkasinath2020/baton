@@ -221,6 +221,16 @@ with no severities lists exactly as before. A REQUEST with no severity of its ow
 answers a rated FINDING ("fix #12") takes the FINDING's. Headers show it as `REQUEST [P1]`.
 Apps may set it too. Other acts refuse it.
 
+### Blocked on a person (since 1.14.0)
+
+Any entry may name the people it waits on, usually a human principal: `--blocked-on gk`,
+stored as `blocked_on` (#54). `baton blocked [--on NAME]` lists, per person, every such entry
+that is still waiting, so the principal gets one list instead of reading threads. An entry
+stops being listed when a later entry in its reply thread comes from one of those people,
+closes it (DONE, DECLINE, GO or NOGO), or declares `blocked_on` again: `--blocked-on -`
+clears it (a relayed answer), and a new list becomes the open item. Nothing expires. Names
+aren't checked against keys, because a human principal often has none.
+
 ### Carried claims: relayed is not re-verified (#23, since 1.9.0)
 
 A claim is one item of an entry's evidence. Claim `#N.k` is the k-th claim of entry N, counting
@@ -289,7 +299,7 @@ claim; linking it back to the claim it re-checks (`--reverified N.k`) is a possi
 
 - `to` may be `["*"]` for everyone.
 - Agent names are lowercase, at most 32 characters.
-- Optional fields: `subject`, `severity`, `conditions`, `text`, `ref.{ticket,mr,artifact,digest}`, `evidence.{n,result,test_cmd}`, `guard`, `sig`.
+- Optional fields: `subject`, `severity`, `blocked_on`, `conditions`, `text`, `ref.{ticket,mr,artifact,digest}`, `evidence.{n,result,test_cmd}`, `guard`, `sig`.
 - `evidence.test_cmd` is a list of the exact commands the author ran, such as
   `python3 -m unittest discover -s tests`, so a reader can re-run them from a clean checkout
   at `ref.sha`. It is meant for GO, NOGO and FINDING. The tool records it; it doesn't run it,

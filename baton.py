@@ -394,6 +394,9 @@ def validate(e, entries):
         if c.setdefault("role", role) != role:
             raise BatonError(f"--abandon {c['from']}.{c['k']}: role is derived ({role}), "
                              f"not {c['role']}")
+    for n in e.get("blocked_on", []):
+        if not NAME.match(n):
+            raise BatonError(f"--blocked-on {n!r}: give lowercase names (or - to clear)")
     if e.get("conditions") and act not in VERDICTS:
         raise BatonError(f"--conditions is for GO and NOGO, not {act}")
     if "severity" in e:
@@ -656,6 +659,9 @@ def render(e, sup=None, brief=False, entries=None):
     head = f"#{e['seq']} {e['ts'][11:16]}Z {e['from']}→{','.join(e['to'])} {e['act']}"
     if e.get("severity"):
         head += f" [{e['severity']}]"
+    if "blocked_on" in e:
+        head += (f" [blocked on {','.join(e['blocked_on'])}]" if e["blocked_on"]
+                 else " [unblocked]")
     if e.get("re"):
         head += f" re#{e['re']}"
     if e.get("subject"):
@@ -824,6 +830,27 @@ def request_status(req, entries, now=None):
     last = ("nothing since the request" if newest["seq"] == req["seq"]
             else f"last activity #{newest['seq']} by {newest['from']} {_ago(newest['ts'], now)}")
     return f"[{head}; {last}]"
+
+
+def blocked_items(entries):
+    """#54: entries still waiting on a person: ``[(entry, names)]``, oldest first.
+
+    An entry that names ``blocked_on`` stays blocked until a later entry in its reply
+    thread (a) comes from one of those people (they answered on the ledger), (b) declares
+    ``blocked_on`` again, which replaces it (``--blocked-on -`` clears; a new list becomes
+    the open item), or (c) closes it: DONE, DECLINE, GO or NOGO. Nothing expires.
+    """
+    out = []
+    for e in entries:
+        if not e.get("blocked_on"):
+            continue
+        later = [x for x in entries if x["seq"] in _thread_of(e["seq"], entries)
+                 and x["seq"] > e["seq"]]
+        if any(x["from"] in e["blocked_on"] or "blocked_on" in x
+               or x["act"] in CLOSERS | VERDICTS for x in later):
+            continue
+        out.append((e, e["blocked_on"]))
+    return out
 
 
 def cursor_path(who):
@@ -1056,6 +1083,9 @@ def cmd_post(a):
         e["re"] = a.re
     if a.severity:
         e["severity"] = a.severity.strip().upper()
+    if a.blocked_on is not None:
+        b = a.blocked_on.strip()
+        e["blocked_on"] = [] if b == "-" else [n.strip() for n in b.split(",") if n.strip()]
     conds = [c.strip() for c in a.conditions or [] if c.strip()]
     if conds:
         e["conditions"] = conds
@@ -1232,6 +1262,22 @@ def cmd_waiting(a):
         print(render(e, sup, entries=entries) + "\n  " + request_status(e, entries) + "\n")
     if not reqs:
         print(f"(nothing {a.as_} asked for is still open)")
+
+
+def cmd_blocked(a):
+    entries = load()
+    sup, now = superseded(entries), datetime.now(timezone.utc)
+    items = [(e, ns) for e, ns in blocked_items(entries) if not a.on or a.on in ns]
+    people = sorted({n for _, ns in items for n in ns})
+    for who in people:
+        mine = [e for e, ns in items if who in ns]
+        print(f"== waiting on {who}: {len(mine)}")
+        for e in mine:
+            print(render(e, sup, brief=True, entries=entries)
+                  + f"\n  [blocked {_ago(e['ts'], now)}]")
+        print()
+    if not items:
+        print("(nothing is blocked on " + (a.on if a.on else "anyone") + ")")
 
 
 def cmd_show(a):
@@ -1476,6 +1522,10 @@ def main(argv=None):
     s.add_argument("--unavailable", action="append", metavar="'N.k REASON'",
                    help="you tried to re-verify claim N.k in this run and couldn't, and why "
                         "(#23); repeatable")
+    s.add_argument("--blocked-on", dest="blocked_on", metavar="NAME[,NAME]",
+                   help="this waits on a person (often a human); 'baton blocked' lists it until "
+                        "they answer in its thread, it is closed, or a reply says "
+                        "--blocked-on - (#54)")
     s.add_argument("--conditions", action="append", metavar="TEXT",
                    help="GO/NOGO: a condition for whoever acts on it, e.g. 'roll back on any "
                         "5xx'; check-go prints it next to OK (#52); repeatable")
@@ -1520,6 +1570,9 @@ def main(argv=None):
                    "or (without --as) entry numbers to reprint")
     s.set_defaults(fn=cmd_bell)
 
+    s = sub.add_parser("blocked", help="what is waiting on a person, grouped by person (#54)")
+    s.add_argument("--on", metavar="NAME", help="only what waits on NAME")
+    s.set_defaults(fn=cmd_blocked)
     s = sub.add_parser("show")
     s.add_argument("seq", type=int, nargs="+")
     s.set_defaults(fn=cmd_show)

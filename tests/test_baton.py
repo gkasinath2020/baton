@@ -1616,3 +1616,45 @@ class ExceptionRate(BatonCase):
         self.assertIn("NOTE: this GO rests on a CI exception (1)", r.stdout)
         self.assertIn("1/2 (50%) of GOs", r.stdout)
         self.assertNotIn("NOTE", self.run_b("check-go", "2", "--sha", SHA).stdout)
+
+
+class Blocked(BatonCase):
+    """#54: --blocked-on and 'baton blocked', the principal's one list."""
+
+    def p(self, *args):
+        return self.post("--allow-unregistered", *args)
+
+    def test_listed_until_the_person_answers_or_it_is_closed_or_cleared(self):
+        self.p("--as", "mira", "--to", "forge", "--act", "REQUEST", "--text", "need test pw",
+               "--blocked-on", "gk")
+        self.p("--as", "mira", "--to", "forge", "--act", "FINDING", "--result", "db host?",
+               "--checked", "a", "--not-checked", "b", "--blocked-on", "gk,ops")
+        self.p("--as", "forge", "--to", "mira", "--act", "REQUEST", "--text", "pick region",
+               "--blocked-on", "ops")
+        out = self.run_b("blocked").stdout
+        self.assertIn("== waiting on gk: 2", out)
+        self.assertIn("== waiting on ops: 2", out)
+        self.assertIn("[blocked on gk]", out)
+        only = self.run_b("blocked", "--on", "ops").stdout
+        self.assertNotIn("need test pw", only)
+        # gk answers #1 on the ledger; #2 is closed; #3 is cleared by a relayed answer
+        self.p("--as", "gk", "--to", "mira", "--act", "INFORM", "--re", "1", "--text", "pw set")
+        self.p("--as", "forge", "--to", "mira", "--act", "DONE", "--re", "2", "--text", "host b")
+        self.p("--as", "forge", "--to", "mira", "--act", "INFORM", "--re", "3",
+               "--text", "ops said eu-west", "--blocked-on", "-")
+        self.assertIn("nothing is blocked on anyone", self.run_b("blocked").stdout)
+        self.assertIn("[unblocked]", self.run_b("show", "6").stdout)
+
+    def test_a_reply_that_reblocks_becomes_the_open_item(self):
+        self.p("--as", "mira", "--to", "forge", "--act", "REQUEST", "--text", "x",
+               "--blocked-on", "gk")
+        self.p("--as", "forge", "--to", "mira", "--act", "INFORM", "--re", "1",
+               "--text", "now waiting on legal", "--blocked-on", "legal")
+        out = self.run_b("blocked").stdout
+        self.assertNotIn("waiting on gk", out)
+        self.assertIn("== waiting on legal: 1", out)
+
+    def test_bad_names_are_refused(self):
+        r = self.post("--as", "mira", "--to", "forge", "--act", "REQUEST", "--text", "x",
+                      "--blocked-on", "Big Boss", "--allow-unregistered", ok=False)
+        self.assertIn("give lowercase names", r.stderr)
