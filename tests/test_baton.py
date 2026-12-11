@@ -1431,3 +1431,38 @@ class Guard(BatonCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeysFollowHome(BatonCase):
+    """#40: keygen under a custom BATON_HOME must not write into the real ~/.baton/keys."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake_home = os.path.join(self.tmp, "home")
+        os.makedirs(self.fake_home)
+        self.env.pop("BATON_KEYS")
+        self.env["HOME"] = self.fake_home
+
+    def test_keygen_with_only_baton_home_writes_beside_the_ledger(self):
+        r = self.run_b("keygen", "--as", "forge")
+        derived = self.env["BATON_HOME"] + ".keys"
+        self.assertTrue(os.path.exists(os.path.join(derived, "forge")), r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.fake_home, ".baton")))
+        self.post("--as", "forge", "--to", "*", "--act", "INFORM", "--text", "x")
+        self.assertIn("sig", self.ledger()[-1])
+        self.assertIn("1 good", self.run_b("verify", "--strict").stdout)
+
+    def test_a_key_made_before_the_fix_still_signs(self):
+        legacy = os.path.join(self.fake_home, ".baton", "keys")
+        self.env["BATON_KEYS"] = legacy
+        self.run_b("keygen", "--as", "forge")
+        del self.env["BATON_KEYS"]
+        self.post("--as", "forge", "--to", "*", "--act", "INFORM", "--text", "x")
+        self.assertIn("sig", self.ledger()[-1])
+        self.assertIn("1 good", self.run_b("verify", "--strict").stdout)
+
+    def test_baton_keys_still_wins(self):
+        self.env["BATON_KEYS"] = os.path.join(self.tmp, "explicit")
+        self.run_b("keygen", "--as", "forge")
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "explicit", "forge")))
+        self.assertFalse(os.path.exists(self.env["BATON_HOME"] + ".keys"))

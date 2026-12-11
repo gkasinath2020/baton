@@ -94,12 +94,32 @@ def signers_path():
     return os.path.join(home(), "allowed_signers")
 
 
+LEGACY_KEYS = "~/.baton/keys"
+
+
 def keys_dir():
-    return os.environ.get("BATON_KEYS", os.path.expanduser("~/.baton/keys"))
+    """Where private keys live (#40). ``BATON_KEYS`` if set. Otherwise, under a custom
+    ``BATON_HOME``, a sibling ``<BATON_HOME>.keys``: derived from the ledger, so a throwaway
+    ledger never writes into the real key store, and outside the ledger directory, so
+    copying or syncing that directory never carries a private key with it. With neither set,
+    ``~/.baton/keys`` as before."""
+    if os.environ.get("BATON_KEYS"):
+        return os.environ["BATON_KEYS"]
+    if os.environ.get("BATON_HOME"):
+        return os.path.abspath(home()).rstrip(os.sep) + ".keys"
+    return os.path.expanduser(LEGACY_KEYS)
 
 
 def key_path(who, mcp=False):
-    return os.path.join(keys_dir(), who + (".mcp" if mcp else ""))
+    """The key ``who`` signs with. Before #40, keys under a custom BATON_HOME went to
+    ``~/.baton/keys``; such a key is still found there (read only), so upgrading never turns
+    a signing agent into an unsigned one. ``keygen`` writes only to ``keys_dir()``."""
+    name = who + (".mcp" if mcp else "")
+    kp = os.path.join(keys_dir(), name)
+    legacy = os.path.join(os.path.expanduser(LEGACY_KEYS), name)
+    if not os.path.exists(kp) and not os.environ.get("BATON_KEYS") and os.path.exists(legacy):
+        return legacy
+    return kp
 
 
 def entry_namespace(entry):
@@ -125,7 +145,7 @@ def keygen(who, mcp=False):
     if not NAME.match(who):
         raise BatonError("agent names are lowercase letters, digits, - and _ (max 32)")
     os.makedirs(keys_dir(), mode=0o700, exist_ok=True)
-    kp = key_path(who, mcp)
+    kp = os.path.join(keys_dir(), who + (".mcp" if mcp else ""))  # never the legacy store
     ns = MCP_NAMESPACE if mcp else NAMESPACE
     if os.path.exists(kp):
         raise BatonError(f"{kp} already exists; refusing to overwrite a signing key")

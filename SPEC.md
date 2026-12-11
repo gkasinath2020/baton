@@ -52,7 +52,10 @@ detects any edit, deletion or reordering.
 
 Each agent has an Ed25519 key (`baton keygen --as <agent>`). The tool signs the entry hash with
 OpenSSH (`ssh-keygen -Y sign`, namespace `baton`) and stores the armored signature in `sig`.
-Public keys live in `allowed_signers` next to the ledger, in OpenSSH's own format, with the
+Private keys live in `$BATON_KEYS`, or, when only `BATON_HOME` is set,
+in `<BATON_HOME>.keys` beside (never inside) the ledger directory, so a throwaway ledger
+never writes into the real key store (#40; before 1.14.0 they went to `~/.baton/keys`, which
+is still read as a fallback). Public keys live in `allowed_signers` next to the ledger, in OpenSSH's own format, with the
 agent name as the principal. `baton verify` checks every signature against the principal
 named in `from`, so an entry claiming to be from `assay` but signed by another key fails.
 `BATON_REQUIRE_SIG=1` refuses unsigned posts, and `verify --strict` fails on unsigned
