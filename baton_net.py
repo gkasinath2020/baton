@@ -41,6 +41,9 @@ TOUCHES = {
         "_cache": "a bare git repository at $BATON_HOME/remote.git (fetched objects)",
         "_mirror": "$BATON_HOME/ledger.jsonl: appends the remote's new entries (under flock)",
         "_lock": "$BATON_HOME/remote.lock (a lock file, empty)",
+        "_save_checkpoint": "$BATON_HOME/checkpoint: the latest checkpoint note (atomic replace)",
+        "checkpoint": "$BATON_WITNESS/<ledger id>/cosigned-<agent>.json: the last checkpoint "
+                      "this agent cosigned (its witness state)",
     },
     "runs": {
         "_git": "git: init --bare, fetch, show, hash-object, mktree, commit-tree, push",
@@ -271,3 +274,201 @@ def status():
     local = baton.load()
     return (f"remote: git {cfg['url']} {cfg['ref']}\nmirror: {len(local)} entries"
             + (f", head #{local[-1]['seq']} {local[-1]['hash'][:16]}" if local else ""))
+
+
+# ---------------------------------------------------------------- checkpoints (D5)
+# A checkpoint is a C2SP signed note over the ledger's RFC 6962 Merkle tree (one leaf per
+# entry: the entry's 32-byte hash). The owner signs it as the log (key name = origin);
+# every member that syncs acts as a witness: it checks the new checkpoint extends the last
+# one it cosigned, then adds a cosignature/v1 line. check-go --cosigned k needs k members
+# other than the GO's author to have cosigned a checkpoint covering the GO, with the same
+# root this reader computes. A host that shows two members different histories can't get
+# both to cosign one checkpoint.
+CK_REF = "refs/heads/baton-checkpoint"
+CK_FILE = "checkpoint"
+
+
+def origin(entries):
+    """The log's origin line: stable for the ledger's life (its first entry's hash)."""
+    return "baton.invalid/" + entries[0]["hash"][:32]
+
+
+def ledger_leaves(entries):
+    import baton_crypto as c
+    return [c.leaf_hash(bytes.fromhex(e["hash"])) for e in entries]
+
+
+def cosigner_name(who, org):
+    return f"{org}/{who}"
+
+
+def member_keys(entries):
+    """{name: raw Ed25519 public key} for members' baton keys (named, not CA)."""
+    import baton_crypto as c
+    v = baton.verifier(entries)
+    out = {}
+    if v.charter is not None:
+        items = [(n, r["key"]) for (n, ns), r in v.state.items()
+                 if ns == baton.NAMESPACE and r["key"] and not r["ca"]]
+    else:
+        items = [(m["name"], m["key"]) for m in baton.signers_file_members(baton.signers_path())
+                 if m["ns"] == baton.NAMESPACE and not m.get("ca")]
+    for n, k in items:
+        if k.startswith("ssh-ed25519 "):
+            out[n] = c.public_from_ssh(k)
+    return out, v.owner
+
+
+def ck_path():
+    return os.path.join(baton.home(), CK_FILE)
+
+
+def read_checkpoint():
+    try:
+        with open(ck_path(), encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def _save_checkpoint(note):
+    tmp = ck_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(note)
+    os.replace(tmp, ck_path())
+
+
+def _fetch_checkpoint():
+    """(commit, note) of the remote checkpoint ref, or (None, None)."""
+    cfg = config()
+    r = _git(["fetch", "--quiet", "--no-tags", cfg["url"], f"+{CK_REF}:refs/baton/ck"])
+    if r.returncode:
+        err = r.stderr.decode(errors="replace").lower()
+        if "find remote ref" in err:
+            return None, None
+        raise baton.BatonError("git fetch of the checkpoint failed: " + err.strip())
+    commit = _git(["rev-parse", "refs/baton/ck"]).stdout.decode().strip()
+    shown = _git(["show", f"{commit}:{CK_FILE}"])
+    return commit, shown.stdout.decode("utf-8") if shown.returncode == 0 else None
+
+
+def _push_checkpoint(note, parent):
+    cfg = config()
+    blob = _git(["hash-object", "-w", "--stdin"], stdin=note.encode()).stdout.decode().strip()
+    tree = _git(["mktree"], stdin=f"100644 blob {blob}\t{CK_FILE}\n".encode()).stdout.decode().strip()
+    commit = _git(["commit-tree", tree, "-m", "baton checkpoint"]
+                  + (["-p", parent] if parent else [])).stdout.decode().strip()
+    r = _git(["push", "--quiet", cfg["url"], f"{commit}:{CK_REF}"])
+    return r.returncode == 0
+
+
+def checkpoint_problem(note, entries):
+    """Why ``note`` is not a checkpoint of a prefix of ``entries`` (this reader's mirror)."""
+    import baton_crypto as c
+    try:
+        text, _ = c.split_note(note)
+        org, size, rh, _ = c.parse_checkpoint(text)
+    except ValueError as x:
+        return f"not a checkpoint: {x}"
+    if not entries or org != origin(entries):
+        return f"checkpoint is for origin {org}, not this ledger"
+    if size > len(entries):
+        return (f"checkpoint covers {size} entries but this mirror has {len(entries)}: "
+                "sync first")
+    if c.root(ledger_leaves(entries[:size])) != rh:
+        return (f"checkpoint root for {size} entries differs from this mirror's: the history "
+                "it signs is not the one this reader holds (a split view, or a rewrite)")
+    return None
+
+
+def cosigners(note, entries):
+    """{member: timestamp} for valid member cosignatures on ``note``; plus whether the
+    owner's log signature is valid."""
+    import baton_crypto as c
+    text, sigs = c.split_note(note)
+    org = c.parse_checkpoint(text)[0]
+    keys, owner = member_keys(entries)
+    out = {}
+    for who, pub in keys.items():
+        ts = c.verify_cosig(text, sigs, cosigner_name(who, org), pub)
+        if ts is not None:
+            out[who] = ts
+    logged = bool(owner and owner in keys and c.verify_log_sig(text, sigs, org, keys[owner]))
+    return out, logged
+
+
+def _witness_state_path(who):
+    return os.path.join(baton.witness_dir(), baton.ledger_id(), f"cosigned-{who}.json")
+
+
+def checkpoint(who, tries=20):
+    """Cosign (and, as owner, log-sign) a checkpoint of the current ledger. Returns the
+    note. Refuses if the ledger doesn't extend the last checkpoint ``who`` cosigned."""
+    import baton_crypto as c
+    remote = config() is not None
+    for attempt in range(tries):
+        if remote:
+            sync()
+            parent, current = _fetch_checkpoint()
+        else:
+            parent, current = None, read_checkpoint()
+        entries = baton.load()
+        if not entries:
+            raise baton.BatonError("the ledger is empty: nothing to checkpoint")
+        keys, owner = member_keys(entries)
+        if who not in keys:
+            raise baton.BatonError(f"{who} has no ssh-ed25519 baton key on this ledger")
+        lv = ledger_leaves(entries)
+        org, size, rh = origin(entries), len(entries), c.root(lv)
+        # witness duty: never cosign a history that doesn't extend what we cosigned before
+        wp = _witness_state_path(who)
+        if os.path.exists(wp):
+            with open(wp, encoding="utf-8") as f:
+                last = json.load(f)
+            if last["size"] > size or c.root(lv[:last["size"]]).hex() != last["root"]:
+                why = (f"{who} cosigned {last['size']} entries with root {last['root'][:16]}; "
+                       "this ledger does not extend that history")
+                baton.record_detection("checkpoint", who, last["size"], last["root"], why,
+                                       entries)
+                raise baton.BatonError("BROKEN: " + why + ". Nothing was signed")
+        text = c.checkpoint_text(org, size, rh)
+        lines = []
+        if current:
+            why = checkpoint_problem(current, entries)
+            if why:
+                raise baton.BatonError("the published checkpoint is wrong for this ledger: "
+                                       + why + ". Nothing was signed")
+            ctext, _ = c.split_note(current)
+            if ctext == text:
+                lines = current[len(ctext) + 1:].splitlines(keepends=True)
+        pub = keys[who]
+        kp = baton.key_path(who)
+        if who == owner and not any(x.startswith(f"{c.DASH} {org} ") for x in lines):
+            sig, _ = c.sign_raw(kp, text.encode())
+            lines.insert(0, c.sig_line(org, c.key_id(org, 0x01, pub), sig))
+        name = cosigner_name(who, org)
+        if not any(x.startswith(f"{c.DASH} {name} ") for x in lines):
+            lines.append(c.cosign(text, name, pub, kp, int(time.time())))
+        if not lines:
+            raise baton.BatonError("nothing to sign")
+        note = text + "\n" + "".join(lines)
+        if remote and not _push_checkpoint(note, parent):
+            time.sleep(0.1 * random.random() * (attempt + 1))
+            continue
+        _save_checkpoint(note)
+        os.makedirs(os.path.dirname(wp), exist_ok=True)
+        with open(wp + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"size": size, "root": rh.hex()}, f)
+        os.replace(wp + ".tmp", wp)
+        return note
+    raise baton.BatonError("the checkpoint kept moving; try again")
+
+
+def sync_checkpoint():
+    """Fetch the remote checkpoint into $BATON_HOME/checkpoint (after sync)."""
+    if config() is None:
+        return read_checkpoint()
+    _, note = _fetch_checkpoint()
+    if note:
+        _save_checkpoint(note)
+    return note

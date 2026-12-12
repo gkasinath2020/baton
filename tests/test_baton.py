@@ -2598,3 +2598,179 @@ class RemoteRejectAndJunk(GitRemoteBase):
             out = self.at("forge", *cmd).stdout
             if "MR 99" in out:
                 self.assertIn("[JUNK: dave is not a member", out, cmd)
+
+
+class CryptoPrimitives(unittest.TestCase):
+    """D5: the pure-Python pieces under checkpoints."""
+
+    def setUp(self):
+        sys.path.insert(0, ROOT)
+        import baton_crypto
+        self.c = baton_crypto
+
+    def test_rfc8032_test_vector_1(self):
+        sk = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        pk = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        sig = bytes.fromhex(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bac"
+            "c61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+        self.assertEqual(self.c.ed25519_public(sk), pk)
+        self.assertEqual(self.c.ed25519_sign_pure(sk, b""), sig)
+        self.assertTrue(self.c.ed25519_verify(pk, b"", sig))
+        self.assertFalse(self.c.ed25519_verify(pk, b"x", sig))
+        self.assertFalse(self.c.ed25519_verify(pk, b"", sig[:63] + b"\x00"))
+
+    def test_consistency_proofs_verify_and_tampering_fails(self):
+        import hashlib
+        leaves = [self.c.leaf_hash(hashlib.sha256(bytes([i])).digest()) for i in range(17)]
+        for n in range(1, 18):
+            rn = self.c.root(leaves[:n])
+            for m in range(1, n + 1):
+                rm = self.c.root(leaves[:m])
+                p = self.c.consistency_proof(m, leaves[:n])
+                self.assertTrue(self.c.verify_consistency(m, n, rm, rn, p), (m, n))
+                if m < n:
+                    self.assertFalse(self.c.verify_consistency(m, n, rn, rn, p), (m, n))
+                    if p:
+                        bad = [bytes(32)] + p[1:]
+                        self.assertFalse(self.c.verify_consistency(m, n, rm, rn, bad), (m, n))
+
+    def test_rfc6962_empty_and_single_leaf(self):
+        import hashlib
+        self.assertEqual(self.c.root([]), hashlib.sha256(b"").digest())
+        self.assertEqual(self.c.root([self.c.leaf_hash(b"")]),
+                         hashlib.sha256(b"\x00").digest())
+
+    def test_vkey_round_trip_and_key_id(self):
+        pk = bytes(range(32))
+        v = self.c.vkey("example.com/log", pk)
+        self.assertEqual(self.c.parse_vkey(v), ("example.com/log", 1, pk))
+        with self.assertRaises(ValueError):
+            self.c.parse_vkey(v.replace("+", "+0", 1)[:-1])
+
+    def test_baton_crypto_declares_what_it_touches(self):
+        found = Touches.sites(Touches, os.path.join(ROOT, "baton_crypto.py"))
+        for kind in ("writes", "runs", "network"):
+            self.assertEqual(found[kind], set(self.c.TOUCHES[kind]), kind)
+
+
+class Checkpoints(BatonCase):
+    """D5: members cosign checkpoints as witnesses; check-go --cosigned k."""
+
+    def setUp(self):
+        super().setUp()
+        for who in ("forge", "assay", "hallmark"):
+            self.run_b("keygen", "--as", who)
+        self.post("--as", "forge", "--to", "assay", "--act", "REQUEST", "--text", "review",
+                  "--sha", SHA)
+        self.post("--as", "assay", "--to", "forge", "--act", "GO", "--re", "1", "--sha", SHA,
+                  "--pipeline", "1", "--checked", "a", "--not-checked", "b")
+
+    def check(self, k):
+        return self.run_b("check-go", "2", "--sha", SHA, "--cosigned", str(k), ok=False)
+
+    def test_cosigned_needs_k_members_other_than_the_author(self):
+        self.assertIn("no checkpoint", self.check(1).stdout)
+        self.run_b("checkpoint", "--as", "assay")  # the GO's author doesn't count
+        self.assertIn("cosigned by 0 member(s) other than assay", self.check(1).stdout)
+        self.run_b("checkpoint", "--as", "forge")
+        self.assertEqual(self.check(1).returncode, 0)
+        self.assertNotEqual(self.check(2).returncode, 0)
+        self.run_b("checkpoint", "--as", "hallmark")
+        self.assertEqual(self.check(2).returncode, 0)
+
+    def test_a_checkpoint_of_a_different_history_is_refused(self):
+        self.run_b("checkpoint", "--as", "forge")
+        self.run_b("checkpoint", "--as", "hallmark")
+        es = self.ledger()
+        es[0]["text"] = "rewritten"
+        sys.path.insert(0, ROOT)
+        import baton
+        es[0]["hash"] = baton.entry_hash(es[0])
+        es[1]["prev"] = es[0]["hash"]
+        es[1]["hash"] = baton.entry_hash(es[1])
+        self.write_ledger(es)  # (signatures now BAD too; the checkpoint check is separate)
+        r = self.check(1)
+        self.assertNotEqual(r.returncode, 0)
+        r = self.run_b("checkpoint", "--as", "forge", ok=False)
+        self.assertIn("does not extend", r.stderr)
+
+    def test_a_witness_never_cosigns_a_history_that_doesnt_extend_its_last(self):
+        self.run_b("checkpoint", "--as", "forge")
+        os.remove(os.path.join(self.env["BATON_HOME"], "checkpoint"))
+        es = self.ledger()[:1]
+        self.write_ledger(es)  # a shorter (rolled back) ledger
+        r = self.run_b("checkpoint", "--as", "forge", ok=False)
+        self.assertIn("does not extend", r.stderr)
+        self.assertIn("detections recorded", self.run_b("verify", ok=False).stdout)
+
+    def test_the_owner_signs_as_the_log_on_a_chartered_ledger(self):
+        self.run_b("keygen", "--as", "gk")
+        self.run_b("charter", "--as", "gk")
+        out = self.run_b("checkpoint", "--as", "gk").stdout
+        self.assertIn("log signature valid", out)
+
+    @unittest.skipUnless(shutil.which("ssh-agent") and shutil.which("ssh-add"), "no ssh-agent")
+    def test_signing_goes_through_ssh_agent_when_it_holds_the_key(self):
+        sys.path.insert(0, ROOT)
+        import baton_crypto
+        sock = os.path.join(self.tmp, "agent.sock")
+        agent = subprocess.Popen(["ssh-agent", "-D", "-a", sock], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(50):
+                if os.path.exists(sock):
+                    break
+                import time
+                time.sleep(0.05)
+            env = dict(os.environ, SSH_AUTH_SOCK=sock)
+            kp = os.path.join(self.env["BATON_KEYS"], "forge")
+            subprocess.run(["ssh-add", "-q", kp], env=env, check=True,
+                           capture_output=True, stdin=subprocess.DEVNULL)
+            old = os.environ.get("SSH_AUTH_SOCK")
+            os.environ["SSH_AUTH_SOCK"] = sock
+            try:
+                sig, how = baton_crypto.sign_raw(kp, b"hello")
+            finally:
+                if old is None:
+                    del os.environ["SSH_AUTH_SOCK"]
+                else:
+                    os.environ["SSH_AUTH_SOCK"] = old
+            self.assertEqual(how, "ssh-agent")
+            pub = baton_crypto.public_from_ssh(open(kp + ".pub").read())
+            self.assertTrue(baton_crypto.ed25519_verify(pub, b"hello", sig))
+            # and the file path gives the same deterministic Ed25519 signature
+            self.assertEqual(sig, baton_crypto.ed25519_sign_pure(
+                baton_crypto.seed_from_ssh_private(kp), b"hello"))
+        finally:
+            agent.terminate()
+            agent.wait()
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class RemoteCheckpoints(GitRemoteBase):
+    """D4/D5 over the git remote: cosignatures from two machines merge on one checkpoint,
+    and a mirror that was shown a different history refuses the published one."""
+
+    def test_cosignatures_from_two_machines_merge(self):
+        self.say("forge", "one")
+        self.say("assay", "two")
+        self.at("forge", "checkpoint", "--as", "forge")
+        out = self.at("assay", "checkpoint", "--as", "assay").stdout
+        self.assertIn("cosigned by assay, forge", out)
+        self.assertIn("cosigned by assay, forge", self.at("forge", "checkpoint").stdout)
+
+    def test_a_split_view_is_caught_by_the_checkpoint(self):
+        self.say("forge", "one")
+        self.at("assay", "sync")
+        self.at("forge", "checkpoint", "--as", "forge")
+        # the host shows assay a different history from here on: assay's mirror can't take
+        # the rewrite, and the checkpoint forge cosigned doesn't match what assay holds
+        es = self.mirror("forge")
+        es[0]["text"] = "other"
+        es[0]["hash"] = self.b.entry_hash(es[0])
+        alt = os.path.join(self.homes["assay"], "ledger.jsonl")
+        with open(alt, "w") as f:
+            f.write(json.dumps(es[0]) + "\n")
+        r = self.at("assay", "sync", ok=False)
+        self.assertNotEqual(r.returncode, 0)

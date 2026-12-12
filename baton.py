@@ -36,7 +36,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.16.0"
+__version__ = "1.17.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -2433,6 +2433,11 @@ def cmd_sync(a):
     for e in new:
         print(render(e, brief=True))
     print(f"synced: {len(new)} new entries")
+    if baton_net.sync_checkpoint():
+        why = baton_net.checkpoint_problem(baton_net.read_checkpoint(), load())
+        if why:
+            print(f"CHECKPOINT WRONG FOR THIS MIRROR: {why}")
+            sys.exit(1)
 
 
 def cmd_touches(a):
@@ -2458,12 +2463,65 @@ def cmd_touches(a):
         print()
 
 
+def cosign_problem(seq, entries, k):
+    """D5: why GO #seq is not covered by a checkpoint that k members other than its author
+    cosigned, with the root this reader computes; or None."""
+    import baton_net
+    note = baton_net.read_checkpoint()
+    if not note:
+        return "no checkpoint here: run 'baton sync' (or 'baton checkpoint --as <you>')"
+    why = baton_net.checkpoint_problem(note, entries)
+    if why:
+        return "checkpoint: " + why
+    import baton_crypto
+    size = baton_crypto.parse_checkpoint(baton_crypto.split_note(note)[0])[1]
+    if size < seq:
+        return (f"the latest checkpoint covers {size} entries, not #{seq}: wait for members "
+                "to cosign a newer one")
+    author = next(e for e in entries if e["seq"] == seq)["from"]
+    who, _ = baton_net.cosigners(note, entries)
+    others = sorted(set(who) - {author})
+    if len(others) < k:
+        return (f"checkpoint {size} is cosigned by {len(others)} member(s) other than "
+                f"{author} ({', '.join(others) or 'none'}); --cosigned needs {k}")
+    return None
+
+
+def cmd_checkpoint(a):
+    import baton_net
+    import baton_crypto
+    if a.as_:
+        note = baton_net.checkpoint(a.as_)
+    else:
+        if baton_net.config():
+            baton_net.sync()
+            baton_net.sync_checkpoint()
+        note = baton_net.read_checkpoint()
+        if not note:
+            print("no checkpoint yet: 'baton checkpoint --as <member>' makes one")
+            return
+    entries = load()
+    text, _ = baton_crypto.split_note(note)
+    org, size, rh, _ = baton_crypto.parse_checkpoint(text)
+    why = baton_net.checkpoint_problem(note, entries)
+    who, logged = baton_net.cosigners(note, entries)
+    print(note, end="")
+    print(f"\ncheckpoint: {size} entries of {len(entries)}; "
+          + (f"WRONG FOR THIS MIRROR: {why}" if why else "root matches this mirror")
+          + f"; log signature {'valid' if logged else 'missing'}; cosigned by "
+          + (", ".join(sorted(who)) or "nobody"))
+    if why:
+        sys.exit(1)
+
+
 def cmd_check_go(a):
     if a.remote_head and not SHA40.match(a.remote_head):
         raise BatonError("--remote-head must be a full 40-hex SHA "
                          "(git ls-remote <remote> <branch>)")
     entries = load()
     why = check_go(a.seq, a.sha, entries, signer=a.signer, remote_head=a.remote_head)
+    if not why and a.cosigned:
+        why = cosign_problem(a.seq, entries, a.cosigned)
     if why:
         print(f"DO NOT ACT: {why}")
         sys.exit(1)
@@ -2645,7 +2703,14 @@ def main(argv=None):
     s.add_argument("--remote-head", dest="remote_head", metavar="SHA",
                    help="the target branch's current head; required when the GO names a "
                         "--base, and must equal it (#48)")
+    s.add_argument("--cosigned", type=int, metavar="K",
+                   help="also require a checkpoint covering the GO, cosigned by K members "
+                        "other than its author, with this reader's root (D5)")
     s.set_defaults(fn=cmd_check_go)
+    s = sub.add_parser("checkpoint", help="show the latest checkpoint, or cosign one "
+                       "(--as you); the owner also signs it as the log (D5)")
+    s.add_argument("--as", dest="as_")
+    s.set_defaults(fn=cmd_checkpoint)
     s = sub.add_parser("touches", help="what this tool reads, writes, runs and connects to "
                        "(#46)")
     s.set_defaults(fn=cmd_touches)
