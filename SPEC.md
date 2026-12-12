@@ -68,19 +68,16 @@ who can write that file can add a key. `baton charter --as <owner>` moves member
 ledger: it posts an ADMIT that names the owner and admits the owner's key plus every key in
 `allowed_signers`. From then on:
 
-- **A charter proves nothing by itself.** It is signed by the key it admits, so anyone who can
-  append could write one. A reader accepts a charter only if it pinned that hash, or the
-  charter's signature verifies against the reader's own `allowed_signers` (the old root hands
-  over to the new one). Otherwise `verify` reports it NOT CONFIRMED and exits non-zero, nothing
-  is pinned, and signatures are still checked against `allowed_signers` as before.
-- **The ledger is the trust root, pinned by one hash.** The charter's 64-hex hash is the only
-  thing a reader must get out of band (a chat, an email, a ticket). `baton pin <hash>` stores
-  it in `$BATON_WITNESS/<ledger id>/charter`, outside the ledger directory; a reader with no
-  pin pins the first charter it sees (trust on first use: `verify` says "pinned NOW on first
-  use" and prints the hash to confirm with the owner). `verify` and
-  `check-go` refuse a ledger whose charter isn't the pinned one. The pin is kept per ledger
-  directory path: move the directory and run `baton pin` again, or the reader re-pins on
-  first use.
+- **A charter is in force only where it is pinned.** It is signed by the key it admits, so
+  anyone who can append could write one, and a member already in `allowed_signers` could use
+  one to make itself owner and remap other members' keys (Assay, #61). So a reader applies a
+  charter only if it pinned that exact hash with `baton pin <hash>`, received from the owner
+  out of band (a chat, an email, a ticket). `charter` pins it for the owner's own machine.
+  There is no trust on first use. A reader without the pin keeps the old rules
+  (`allowed_signers`), and `verify` says the charter is NOT PINNED and exits non-zero until
+  someone confirms it. A pin that names a different hash is BROKEN, and `check-go` refuses.
+  The pin lives in `$BATON_WITNESS/<ledger id>/charter`, outside the ledger directory, keyed
+  by the ledger directory's path: move the directory and pin again.
 - **Entry N is checked against the membership as of N−1**, as recorded by valid ADMIT, REMOVE
   and ROTATE entries. Entries before the charter are checked against the charter's
   membership. A key added to `allowed_signers` by hand signs nothing. After the charter an

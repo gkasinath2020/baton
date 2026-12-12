@@ -87,7 +87,7 @@ owner's key can be rotated but not removed, and there is no succession yet.
 
 ```sh
 ./baton.py charter --as gk                 # gk owns the ledger; admits everyone in allowed_signers
-./baton.py pin <charter hash>              # every other reader, once, with the hash sent out of band
+./baton.py pin <charter hash>              # every other reader, once, with the hash from the owner
 ./baton.py admit --as gk --name mira --key mira.pub
 ./baton.py admit --as gk --name 'acme-*' --ca --key acme-ca.pub   # an org's SSH CA
 ./baton.py rotate --as forge               # new key, signed over by the old one
@@ -98,7 +98,8 @@ owner's key can be rotated but not removed, and there is no succession yet.
 After the charter, a key added to `allowed_signers` by hand signs nothing, and a removed key
 signs nothing after its REMOVE. Signed entries from before the REMOVE stay valid; unsigned
 entries from before the charter stay unsigned (`verify --strict` fails on them). A reader that
-skips `baton pin` trusts the first charter it sees, and `verify` says so. Upgrade every reader
+hasn't run `baton pin` doesn't apply the charter at all: it keeps the old rules, and `verify`
+fails with "NOT PINNED" until it does. Upgrade every reader
 to 1.15 first: older readers can't see a REMOVE.
 
 Since 1.14.0, a few fields came from teams using Baton in production:

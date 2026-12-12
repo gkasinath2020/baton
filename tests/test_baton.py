@@ -2080,7 +2080,7 @@ class CharterUnsignedHistory(BatonCase):
         self.assertIn("1 unsigned [1]", v.stdout)
         self.assertNotEqual(self.run_b("verify", "--strict", ok=False).returncode, 0)
 
-    def test_first_use_pin_is_announced(self):
+    def test_an_unpinned_charter_is_not_in_force_and_says_so(self):
         self.run_b("keygen", "--as", "gk")
         self.run_b("charter", "--as", "gk")
         wit = self.env["BATON_WITNESS"]
@@ -2088,8 +2088,11 @@ class CharterUnsignedHistory(BatonCase):
             p = os.path.join(wit, d, "charter")
             if os.path.exists(p):
                 os.remove(p)
-        self.assertIn("pinned NOW on first use", self.run_b("verify").stdout)
-        self.assertIn("pinned in", self.run_b("verify").stdout)
+        r = self.run_b("verify", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("NOT PINNED", r.stdout)  # no trust on first use (Assay, #61)
+        self.assertFalse(any(os.path.exists(os.path.join(wit, d, "charter"))
+                             for d in os.listdir(wit)))
 
 
 class CaCannotImpersonate(BatonCase):
@@ -2219,7 +2222,7 @@ class CharterAnchor(BatonCase):
         self.assertNotEqual(r.returncode, 0, r.stdout)
         v = self.run_b("verify", ok=False)
         self.assertNotEqual(v.returncode, 0)
-        self.assertIn("NOT CONFIRMED", v.stdout)
+        self.assertIn("NOT PINNED", v.stdout)
         wit = self.env["BATON_WITNESS"]
         pins = [os.path.join(wit, d, "charter") for d in os.listdir(wit)] if os.path.isdir(wit) else []
         self.assertFalse(any(os.path.exists(p) for p in pins))
@@ -2264,3 +2267,33 @@ class CertExpiry(BatonCase):
         e = {"from": "acme-bot", "hash": "h", "sig": open(m + ".sig").read()}
         self.assertFalse(baton.check_sig(e, signers))
         self.assertTrue(baton.check_sig(e, signers, verify_time="20200115120000Z"))
+
+
+class MemberCharterRemap(BatonCase):
+    """Assay, PR #61 re-review: a real member appends a raw charter (signed with its real
+    key) that maps another member's name to a key it holds, then a GO as that member.
+    Without the reader's pin the charter changes nothing."""
+
+    def test_a_members_raw_charter_cannot_remap_another_member(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        self.run_b("keygen", "--as", "alice")
+        self.run_b("keygen", "--as", "bob")
+        self.post("--as", "bob", "--to", "alice", "--act", "INFORM", "--text", "genuine")
+        keys = self.env["BATON_KEYS"]
+        fake = os.path.join(self.tmp, "fake-bob")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", fake],
+                       check=True, stdin=subprocess.DEVNULL)
+        pub = lambda p: " ".join(open(p + ".pub").read().split()[:2])
+        Membership.raw(self, {"from": "alice", "act": "ADMIT", "owner": "alice", "members": [
+            {"name": "alice", "ns": "baton", "key": pub(os.path.join(keys, "alice"))},
+            {"name": "bob", "ns": "baton", "key": pub(fake)}]}, os.path.join(keys, "alice"))
+        go = Membership.raw(self, {"from": "bob", "act": "GO", "to": ["alice"],
+                                   "ref": {"sha": SHA, "pipeline": "1"},
+                                   "evidence": {"checked": ["a"], "not_checked": ["b"]}}, fake)
+        r = self.run_b("check-go", str(go["seq"]), "--sha", SHA, "--from", "bob", ok=False)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        v = self.run_b("verify", ok=False)
+        self.assertIn("NOT PINNED", v.stdout)
+        self.assertIn(f"BAD [{go['seq']}]", v.stdout)

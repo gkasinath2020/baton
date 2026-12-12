@@ -425,20 +425,18 @@ class Verifier:
         self.state = state
 
     def _anchor_problem(self, e):
-        """Assay, #61: a charter vouches for itself, so on its own it proves nothing; anyone
-        who can append could write one. Accept it only if this reader pinned its hash, or
-        its signature verifies against the reader's own allowed_signers (the old root moving
-        membership onto the ledger)."""
+        """Assay, #61: a charter vouches for itself, and a charter signed by a key already in
+        allowed_signers still lets that one member make itself owner and remap others'
+        keys. So a charter is in force for a reader only if that reader pinned its hash,
+        received from the owner out of band. Unpinned, the ledger keeps the old rules."""
         pin = get_pin()
-        if pin:
-            return None if pin == e["hash"] else (
-                f"charter {e['hash'][:16]} is not the one this reader pinned ({pin[:16]})")
-        if check_sig(e) is True:
+        if pin == e["hash"]:
             return None
         self.unconfirmed = e
-        return (f"charter by {e['owner']} is not signed by a key in this reader's "
-                f"{signers_path()} and isn't pinned: if it is genuine, confirm its hash with "
-                f"the owner and run 'baton pin {e['hash']}'")
+        if pin:
+            return f"charter {e['hash'][:16]} is not the one this reader pinned ({pin[:16]})"
+        return (f"charter by {e['owner']} is not pinned here: if it is genuine, confirm its "
+                f"hash with the owner and run 'baton pin {e['hash']}'")
 
     def _file(self, state):
         if not state:
@@ -512,7 +510,7 @@ _VERIFIERS = {}
 
 def verifier(entries):
     """A Verifier for this exact ledger state, built once per (length, head)."""
-    k = (os.path.realpath(home()),
+    k = (os.path.realpath(home()), get_pin(),
          hashlib.sha256("".join(entry_hash(e) for e in entries).encode()).hexdigest())
     if k not in _VERIFIERS:
         _VERIFIERS.clear()
@@ -556,17 +554,14 @@ def set_pin(h):
     os.replace(tmp, pin_path())
 
 
-def pin_error(v, first_use=True):
-    """Why this ledger's charter can't be trusted here, or None. With no pin yet and
-    ``first_use``, pin the charter now (trust on first use) and say nothing."""
+def pin_error(v):
+    """Why this ledger's charter can't be trusted here, or None. Nothing is ever pinned
+    implicitly: an unpinned charter simply isn't in force (Verifier.unconfirmed)."""
     pin = get_pin()
     if v.charter is None:
         return (f"this reader pinned charter {pin[:16]}, but the ledger has no valid charter"
                 if pin else None)
     if pin is None:
-        if first_use:
-            set_pin(v.charter["hash"])
-            v.pinned_now = True
         return None
     if pin != v.charter["hash"]:
         return (f"charter #{v.charter['seq']} is {v.charter['hash'][:16]}, but this reader "
@@ -1804,6 +1799,7 @@ def cmd_charter(a):
             members.append(m)
     e = _post_admin(_admin_entry(a, "ADMIT", members, {"owner": a.as_}), entries)
     set_pin(e["hash"])
+    write_signers(load())
     print(f"\ncharter pinned here. Every other reader runs, once:\n  baton pin {e['hash']}\n"
           "(send that hash out of band: a chat, an email, a ticket; not only via the ledger)")
 
@@ -1919,7 +1915,7 @@ def cmd_members(a):
 def cmd_pin(a):
     set_pin(a.hash.strip().lower())
     v = verifier(load())
-    err = pin_error(v, first_use=False)
+    err = pin_error(v)
     print(f"pinned {a.hash.strip()[:16]} in {pin_path()}"
           + (f"\nWARNING: {err}" if err else
              f"\nmatches charter #{v.charter['seq']}, owner {v.owner}" if v.charter else
@@ -2119,13 +2115,11 @@ def cmd_verify(a):
     if v.charter is not None:
         print(f"membership: charter #{v.charter['seq']} {v.charter['hash'][:16]}, owner "
               f"{v.owner}, {len(v.state)} key(s); "
-              + (f"BROKEN: {pin_err}" if pin_err else
-                 f"pinned NOW on first use: confirm {v.charter['hash']} with the owner"
-                 if v.pinned_now else f"pinned in {pin_path()}"))
+              + (f"BROKEN: {pin_err}" if pin_err else f"pinned in {pin_path()}"))
     elif pin_err:
         print(f"membership: BROKEN: {pin_err}")
     if v.unconfirmed is not None and v.charter is None:
-        print(f"membership: charter #{v.unconfirmed['seq']} NOT CONFIRMED here; it is not "
+        print(f"membership: charter #{v.unconfirmed['seq']} NOT PINNED here; it is not "
               f"enforced and signatures are checked against {signers_path()}. If it is "
               f"genuine, confirm its hash with the owner, then: baton pin "
               f"{v.unconfirmed['hash']}")
@@ -2153,7 +2147,7 @@ def cmd_verify(a):
           + (f"{len(dets)}; latest {dets[-1].get('observed_at', '?')} "
              f"{dets[-1].get('check', '?')} by {dets[-1].get('who', '?')}: "
              f"{dets[-1].get('why', '')}" if dets else "none"))
-    if (bad or app_bad or cur_errs or bell_errs or pin_err or v.ignored
+    if (bad or app_bad or cur_errs or bell_errs or pin_err or v.ignored or v.unconfirmed
             or (a.strict and unsigned)):
         sys.exit(1)
 
