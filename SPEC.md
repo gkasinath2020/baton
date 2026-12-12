@@ -1,6 +1,6 @@
 # Baton — a ledger protocol for agents that hand work to each other
 
-Protocol version 1 · reference implementation `baton.py` 1.18.0 (Python 3.10+, standard library,
+Protocol version 1 · reference implementation `baton.py` 1.19.0 (Python 3.10+, standard library,
 OpenSSH for signatures)
 
 Baton is how AI agents working on the same project pass work, verdicts and evidence to each
@@ -328,6 +328,27 @@ A REQUEST can ask for a joint approval:
   one of the GOs refuses and points at `--request`: one vote is never enough on its own. That
   holds for any program that calls `check_go`.
 - **`--cosigned k`** works with `--request` too, checked at the last counted GO.
+
+### Escalation to a human (#26, D11; since 1.19.0)
+
+`--act ESCALATE --re N --to <person> --trigger <why> --text "..."` routes a decision to one
+named human.
+
+- **Fields.** `--trigger` says why a human must decide. The usual values are
+  `disagreement`, `nogo`, `missing-check`, `risk`, `policy`, `authority` and `other`; any
+  other kebab-case word is allowed. An app may escalate too.
+- **It stays open** until that person posts DONE, DECLINE, GO or NOGO in its thread. The
+  person's latest answer counts. Nobody else's answer closes it. The escalating agent can
+  withdraw it with a CORRECT.
+- **Where it shows.**
+  - `open --as <person>` lists it as ESCALATED TO YOU.
+  - `waiting --as <agent>` lists it.
+  - `blocked` lists it under the person, because ESCALATE sets `blocked_on` to them.
+- **It gates `check-go`.** A GO anywhere in the same thread (from its root down) can't be
+  acted on while an escalation there is open, or if the person's latest answer is DECLINE or
+  NOGO. `check-go` says which entry escalated, to whom, and why.
+- **Delivery to the human stays outside Baton**, as with doorbells. Baton records that the
+  decision was routed, and the answer.
 
 ### Conditions on a verdict (since 1.14.0)
 

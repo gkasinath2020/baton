@@ -36,7 +36,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.18.0"
+__version__ = "1.19.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -47,7 +47,7 @@ NAMESPACE = "baton"
 MCP_NAMESPACE = "baton-mcp"
 #: What an app may post. Approvals (GO, NOGO), closers (DONE, DECLINE) and CORRECT, which
 #: can supersede a GO, stay CLI-only (#30).
-MCP_ACTS = {"INFORM", "REQUEST", "ACK", "FINDING", "COUNT"}
+MCP_ACTS = {"INFORM", "REQUEST", "ACK", "FINDING", "COUNT", "ESCALATE"}
 
 ACTS = {
     # act: (needs_re, needs_text)
@@ -61,6 +61,7 @@ ACTS = {
     "FINDING": (False, True),
     "COUNT": (False, False),
     "CORRECT": (True, True),
+    "ESCALATE": (True, True),  # #26 (D11): a decision routed to one named human
     # membership on the ledger (#25): posted with baton charter/admit/remove/rotate
     "ADMIT": (False, False),
     "REMOVE": (False, True),
@@ -81,6 +82,9 @@ CLOSERS = {"DONE", "DECLINE"}
 #: Views only: closing never makes a GO valid (that is ``check-go``), and an entry with no
 #: ``--re`` closes nothing.
 VERDICTS = {"GO", "NOGO"}
+#: Why an agent escalated (#26). Kebab-case; these are the usual ones, others are allowed.
+TRIGGERS = ("disagreement", "nogo", "missing-check", "risk", "policy", "authority", "other")
+TRIGGER = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 # Acts whose scope or correction must survive skimming: read --brief prints them in full.
 FULL_IN_BRIEF = {"GO", "NOGO", "FINDING", "CORRECT"}
 # Guard verdicts worth a reader's attention. Others ("allowed", "monitored", "unchecked")
@@ -899,6 +903,14 @@ def validate(e, entries):
             raise BatonError("the requester can't be one of its own approvers")
         if not SHA40.match((e.get("ref") or {}).get("sha", "")):
             raise BatonError("a joint approval binds to an exact commit: give --sha")
+    if act == "ESCALATE":
+        if len(e["to"]) != 1 or e["to"][0] == "*" or e["to"][0] == e["from"]:
+            raise BatonError("ESCALATE goes --to exactly one named person, not yourself or *")
+        if not TRIGGER.match(e.get("trigger") or ""):
+            raise BatonError("ESCALATE needs --trigger: why a human must decide, e.g. "
+                             + ", ".join(TRIGGERS))
+    elif "trigger" in e:
+        raise BatonError("--trigger is for ESCALATE")
     if e.get("conditions") and act not in VERDICTS:
         raise BatonError(f"--conditions is for GO and NOGO, not {act}")
     if "severity" in e:
@@ -1349,6 +1361,8 @@ def render(e, sup=None, brief=False, entries=None):
         lines.append(f"  test: {c}")
     for c in e.get("conditions", []):
         lines.append(f"  CONDITION: {c}")
+    if e.get("trigger"):
+        lines.append(f"  ESCALATED TO {e['to'][0]}, trigger: {e['trigger']}")
     if e.get("needs"):
         lines.append(f"  NEEDS {e['needs']['n']} GO(s) from: {', '.join(e['needs']['approvers'])}"
                      " (any one's NOGO vetoes)")
@@ -1512,6 +1526,56 @@ def by_severity(reqs, entries):
     with no severities lists exactly as before."""
     rank = {p: i for i, p in enumerate(SEVERITIES)}
     return sorted(reqs, key=lambda e: rank.get(severity_of(e, entries), len(SEVERITIES)))
+
+
+def escalation_answer(esc, entries):
+    """#26: the named human's latest DONE, DECLINE, GO or NOGO in the escalation's thread,
+    or None while it is open. A CORRECT by the escalating agent withdraws it (returns the
+    CORRECT)."""
+    thread = _thread_of(esc["seq"], entries)
+    human = esc["to"][0]
+    ans = None
+    v = verifier(entries)
+    for e in entries:
+        # like a joint approval's votes (Assay, #65): only signed CLI entries answer or withdraw
+        if e["seq"] in thread and e["seq"] != esc["seq"] and not e.get("via") and \
+                v.check(e) is True:
+            if e["from"] == human and e["act"] in CLOSERS | VERDICTS and \
+                    e["seq"] not in junk_seqs(entries):
+                ans = e
+            elif e["act"] == "CORRECT" and e.get("re") == esc["seq"] and \
+                    e["from"] == esc["from"]:
+                return e
+    return ans
+
+
+def open_escalations(entries, to=None, by=None):
+    junk = junk_seqs(entries)
+    return [e for e in entries if e["act"] == "ESCALATE" and e["seq"] not in junk
+            and (to is None or e["to"][0] == to) and (by is None or e["from"] == by)
+            and escalation_answer(e, entries) is None]
+
+
+def escalation_problem(seq, entries):
+    """Why GO #seq can't be acted on because of an escalation in its thread, or None."""
+    by = {e["seq"]: e for e in entries}
+    root, seen = seq, set()
+    while by.get(root, {}).get("re") in by and root not in seen:
+        seen.add(root)
+        root = by[root]["re"]
+    junk = junk_seqs(entries)
+    for x in sorted(_thread_of(root, entries)):
+        esc = by[x]
+        if esc["act"] != "ESCALATE" or x in junk:  # a non-member can't stall a real GO
+            continue
+        ans = escalation_answer(esc, entries)
+        who, why = esc["to"][0], esc.get("trigger")
+        if ans is None:
+            return (f"#{x} escalated this to {who} ({why}) and {who} hasn't answered: a "
+                    "human decides here")
+        if ans["act"] in ("DECLINE", "NOGO"):
+            return f"#{x} escalated this to {who} ({why}), who said {ans['act']} in #{ans['seq']}"
+    return None
 
 
 def open_requests(who, entries):
@@ -1882,6 +1946,10 @@ def cmd_post(a):
             raise BatonError("--needs N and --approvers a,b,c go together")
         e["needs"] = {"n": a.needs,
                       "approvers": [x.strip() for x in a.approvers.split(",") if x.strip()]}
+    if a.trigger:
+        e["trigger"] = a.trigger.strip().lower()
+        if e["act"] == "ESCALATE" and a.blocked_on is None:
+            e["blocked_on"] = list(e["to"])  # shows in 'baton blocked' until answered
     if a.subject:
         e["subject"] = a.subject
     if text:
@@ -2253,6 +2321,10 @@ def cmd_read(a):
 def cmd_open(a):
     entries = load()
     sup = superseded(entries)
+    for e in open_escalations(entries, to=a.as_):
+        if e["seq"] >= a.since:
+            print(render(e, sup, entries=entries) + f"\n  [ESCALATED TO YOU: {e['trigger']}; "
+                  "answer with DONE, DECLINE, GO or NOGO --re this]\n")
     reqs = [e for e in open_requests(a.as_, entries) if e["seq"] >= a.since]
     for e in reqs:
         print(render(e, sup, entries=entries) + "\n  " + request_status(e, entries) + "\n")
@@ -2263,6 +2335,10 @@ def cmd_open(a):
 def cmd_waiting(a):
     entries = load()
     sup = superseded(entries)
+    for e in open_escalations(entries, by=a.as_):
+        if e["seq"] >= a.since:
+            print(render(e, sup, entries=entries) + f"\n  [escalated to {e['to'][0]}: "
+                  "no answer yet]\n")
     reqs = [e for e in waiting_requests(a.as_, entries) if e["seq"] >= a.since]
     for e in reqs:
         print(render(e, sup, entries=entries) + "\n  " + request_status(e, entries) + "\n")
@@ -2467,6 +2543,9 @@ def _check_go(seq, sha, entries, signer=None, remote_head=None):
         w = withdrawn((seq, k), entries)
         if w:  # Assay #2337: an abandon must not quietly pull the ground from under a GO
             return f"#{seq}'s evidence #{seq}.{k} was withdrawn by its author, #{w[0]['seq']}"
+    w = escalation_problem(seq, entries)
+    if w:
+        return w
     for c in e.get("evidence", {}).get("carried", []):  # Assay #2341: carried evidence too
         root = claim_root(c["from"], c["k"], entries)
         w = withdrawn(root, entries)
@@ -2756,6 +2835,8 @@ def main(argv=None):
     s.add_argument("--needs", type=int, metavar="N",
                    help="REQUEST: a joint approval needing N GOs from --approvers (#28)")
     s.add_argument("--approvers", metavar="A,B,C", help="who may approve a --needs REQUEST")
+    s.add_argument("--trigger", help="ESCALATE: why a human must decide (" +
+                   ", ".join(TRIGGERS) + ") (#26)")
     s.add_argument("--subject")
     s.add_argument("--severity", metavar="P0..P3",
                    help="FINDING or REQUEST: P0 (worst) to P3; open/waiting list by it (#55)")

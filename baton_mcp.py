@@ -156,6 +156,9 @@ POST_TOOL = {
             "not_checked": {"type": "array", "items": _STR, "minItems": 1, "maxItems": 10},
             "result": {"type": "string", "maxLength": 1000},
             "n": {"type": "integer", "minimum": 1, "maximum": 1_000_000},
+            "trigger": {"type": "string", "pattern": baton.TRIGGER.pattern,
+                        "description": "ESCALATE only: why a human must decide ("
+                                       + ", ".join(baton.TRIGGERS) + ")"},
         },
         "required": ["to", "act"],
         "additionalProperties": False,
@@ -291,9 +294,11 @@ def t_post(who, args, box):
                         f"{MAX_POSTS_PER_HOUR}); nothing was written")
     e = {"v": baton.VERSION, "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "from": who, "to": to,
          "act": args["act"], "via": "mcp"}
-    for k in ("re", "subject", "text", "severity"):
+    for k in ("re", "subject", "text", "severity", "trigger"):
         if args.get(k):
             e[k] = args[k]
+    if e["act"] == "ESCALATE":
+        e["blocked_on"] = list(to)  # #26: shows in 'baton blocked' until answered
     ref = {k: args[k].strip() for k in ("ticket", "sha") if args.get(k, "").strip()}
     if ref:
         e["ref"] = ref
