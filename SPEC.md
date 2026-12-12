@@ -68,15 +68,26 @@ who can write that file can add a key. `baton charter --as <owner>` moves member
 ledger: it posts an ADMIT that names the owner and admits the owner's key plus every key in
 `allowed_signers`. From then on:
 
+- **A charter proves nothing by itself.** It is signed by the key it admits, so anyone who can
+  append could write one. A reader accepts a charter only if it pinned that hash, or the
+  charter's signature verifies against the reader's own `allowed_signers` (the old root hands
+  over to the new one). Otherwise `verify` reports it NOT CONFIRMED and exits non-zero, nothing
+  is pinned, and signatures are still checked against `allowed_signers` as before.
 - **The ledger is the trust root, pinned by one hash.** The charter's 64-hex hash is the only
   thing a reader must get out of band (a chat, an email, a ticket). `baton pin <hash>` stores
   it in `$BATON_WITNESS/<ledger id>/charter`, outside the ledger directory; a reader with no
-  pin pins the first charter it sees (trust on first use, said by `verify`). `verify` and
-  `check-go` refuse a ledger whose charter isn't the pinned one.
+  pin pins the first charter it sees (trust on first use: `verify` says "pinned NOW on first
+  use" and prints the hash to confirm with the owner). `verify` and
+  `check-go` refuse a ledger whose charter isn't the pinned one. The pin is kept per ledger
+  directory path: move the directory and run `baton pin` again, or the reader re-pins on
+  first use.
 - **Entry N is checked against the membership as of N−1**, as recorded by valid ADMIT, REMOVE
   and ROTATE entries. Entries before the charter are checked against the charter's
-  membership. A key added to `allowed_signers` by hand signs nothing. On a chartered ledger
-  an unsigned entry is BAD, and `post` refuses a non-member before writing.
+  membership. A key added to `allowed_signers` by hand signs nothing. After the charter an
+  unsigned entry is BAD; unsigned entries from before it stay unsigned (`verify --strict`
+  fails on them). `charter` refuses a ledger that already has BAD entries and lists the
+  unsigned ones. `post` refuses a non-member, and a local key that isn't the member's key on
+  the ledger (a rotation that didn't finish: `baton rotate` again completes it).
 - **Who may change it (D7).** Only the owner posts ADMIT and REMOVE. A member may ROTATE its own
   key, signed with the old one (`baton rotate --as me` makes the new key, posts the ROTATE and
   swaps the files, keeping the old as `<key>.retired-<seq>`); the owner may rotate anyone's.
@@ -92,8 +103,14 @@ ledger: it posts an ADMIT that names the owner and admits the owner's key plus e
   an org's SSH CA for every agent name starting `acme-`. Such an agent signs with an OpenSSH
   certificate from that CA (`<key>-cert.pub` next to its key, used automatically) whose
   principals list its own name, so the org issues and rotates its agents' keys without a
-  ledger entry each time. The certificate's validity period is OpenSSH's to enforce, checked
-  at verify time, not at post time.
+  ledger entry each time. A certificate is checked as of the entry's own `ts`, so history
+  stays valid after short-lived certificates expire; because the author sets `ts`, a
+  CA-signed entry dated more than 5 minutes before the entry it follows is BAD. `post` checks
+  the certificate against the current time. A CA can never sign as the owner or as any name
+  the ledger admitted by name, even after that name is removed: such a pattern is refused at
+  admit and ignored by readers.
+- **An app key never changes membership.** ADMIT, REMOVE and ROTATE posted `via` an app are
+  ignored by readers.
 - **`allowed_signers` becomes derived.** After each membership entry the tool rewrites it with
   every key the ledger has ever admitted, so tools older than 1.15 still verify history. Those
   older readers can't see a REMOVE: upgrade every reader before you rely on one.

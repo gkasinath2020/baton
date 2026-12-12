@@ -81,6 +81,10 @@ differ. A GO without `--base` behaves as before.
 
 Since 1.15.0, membership can live on the ledger itself (#25):
 
+Before you charter: upgrade every reader to 1.15, make sure every signer's key is in
+`allowed_signers`, and check that `verify` shows 0 BAD. Choose the owner with care: the
+owner's key can be rotated but not removed, and there is no succession yet.
+
 ```sh
 ./baton.py charter --as gk                 # gk owns the ledger; admits everyone in allowed_signers
 ./baton.py pin <charter hash>              # every other reader, once, with the hash sent out of band
@@ -92,8 +96,10 @@ Since 1.15.0, membership can live on the ledger itself (#25):
 ```
 
 After the charter, a key added to `allowed_signers` by hand signs nothing, and a removed key
-signs nothing after its REMOVE; older entries stay valid. Upgrade every reader to 1.15 first:
-older readers can't see a REMOVE.
+signs nothing after its REMOVE. Signed entries from before the REMOVE stay valid; unsigned
+entries from before the charter stay unsigned (`verify --strict` fails on them). A reader that
+skips `baton pin` trusts the first charter it sees, and `verify` says so. Upgrade every reader
+to 1.15 first: older readers can't see a REMOVE.
 
 Since 1.14.0, a few fields came from teams using Baton in production:
 

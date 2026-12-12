@@ -114,6 +114,7 @@ TOUCHES = {
         "set_pin": "$BATON_WITNESS/<ledger id>/charter: the charter hash this reader trusts",
         "write_signers": "$BATON_HOME/allowed_signers, rewritten from the ledger's membership "
                          "after a charter, admit, remove or rotate (for older tools)",
+        "cmd_rotate": "creates the key directory if needed, for the new key (#25)",
         "retire_key": "renames your old key to <key>.retired-<seq> after 'baton rotate'",
     },
     "runs": {
@@ -234,7 +235,7 @@ def sign(who, digest, mcp=False):
         return open(msg + ".sig", encoding="utf-8").read()
 
 
-def check_sig(entry, signers=None):
+def check_sig(entry, signers=None, verify_time=None):
     """True/False for a signed entry; None if unsigned. ``signers``: an allowed_signers file
     (default: the one beside the ledger; a chartered ledger passes its own, see Verifier)."""
     signers = signers or signers_path()
@@ -247,7 +248,8 @@ def check_sig(entry, signers=None):
         sp = os.path.join(d, "s")
         with open(sp, "w") as f:
             f.write(sig)
-        r = _ssh_keygen(["-Y", "verify", "-f", signers, "-I", entry["from"],
+        at = ["-O", f"verify-time={verify_time}"] if verify_time else []
+        r = _ssh_keygen(["-Y", "verify", "-f", signers, "-I", entry["from"]] + at + [
                          "-n", entry_namespace(entry), "-s", sp],
                         stdin=entry["hash"].encode())
         return r.returncode == 0
@@ -298,6 +300,8 @@ def apply_admin(state, e, owner):
     members = e.get("members") or []
     if not members:
         return None, "names no members"
+    if state and "owner" in e:
+        return None, "this ledger already has a charter; a second one changes nothing"
     new = dict(state)
     for m in members:
         why = _member_ok(m, need_key=e["act"] != "REMOVE")
@@ -305,17 +309,27 @@ def apply_admin(state, e, owner):
             return None, f"{m.get('name')!r}: {why}"
         k = (m["name"], m["ns"])
         if e["act"] == "ADMIT":
-            if k in new:
+            if k in new and new[k]["key"]:
                 return None, f"{m['name']} already has a {m['ns']} key (ROTATE it instead)"
+            if m.get("ca"):
+                covered = sorted({n for (n, ns_), r in new.items() if not r["ca"]
+                                  and fnmatch.fnmatchcase(n, m["name"])} | (
+                    {owner} if fnmatch.fnmatchcase(owner, m["name"]) else set()))
+                if covered:
+                    return None, (f"CA pattern {m['name']} would cover {', '.join(covered)}, "
+                                  "already admitted by name; pick a pattern that doesn't")
             new[k] = {"key": parse_pubkey(m["key"]), "ca": bool(m.get("ca"))}
         elif e["act"] == "REMOVE":
-            if k not in new:
+            if k not in new or not new[k]["key"]:
                 return None, f"{m['name']} has no {m['ns']} key to remove"
             if k == (owner, NAMESPACE):
                 return None, "the owner's key can't be removed (rotate it instead)"
-            del new[k]
+            if new[k]["ca"]:
+                del new[k]
+            else:  # a tombstone: a removed name never falls to a CA pattern
+                new[k] = {"key": None, "ca": False}
         else:  # ROTATE
-            if k not in new:
+            if k not in new or not new[k]["key"]:
                 return None, f"{m['name']} has no {m['ns']} key to rotate"
             if e["from"] not in (owner, m["name"]):
                 return None, f"only {m['name']} or the owner may rotate {m['name']}'s key"
@@ -339,9 +353,24 @@ def charter_problems(e):
     return None
 
 
+def signers_for(state, name, ns):
+    """The part of ``state`` that may sign as ``name`` in ``ns``. An explicitly admitted name
+    signs only with its own key: no CA line ever covers it (Forge, #61: a CA pattern that
+    matched the owner let the CA issue itself an owner certificate). A name without one
+    signs only through a CA admitted for a pattern it matches."""
+    k = (name, ns)
+    if k in state and not state[k]["ca"]:
+        return {k: state[k]} if state[k]["key"] else {}
+    return {
+        (n, s): r for (n, s), r in state.items()
+        if s == ns and r["ca"] and fnmatch.fnmatchcase(name, n)}
+
+
 def signers_text(state):
     lines = []
     for (name, ns), r in sorted(state.items()):
+        if not r["key"]:
+            continue
         opt = ("cert-authority," if r["ca"] else "") + f'namespaces="{ns}"'
         lines.append(f"{name} {opt} {r['key']}")
     return "\n".join(lines) + "\n"
@@ -357,6 +386,8 @@ class Verifier:
 
     def __init__(self, entries):
         self.entries, self.charter, self.owner = entries, None, None
+        self.pinned_now = False
+        self.unconfirmed = None
         self.ignored = {}  # seq -> why an admin entry was ignored
         self._tmp = None
         self._versions = []  # (seq, state): state in force AFTER entry seq
@@ -365,12 +396,18 @@ class Verifier:
         for e in entries:
             if e["act"] not in ADMIN_ACTS:
                 continue
+            if e.get("via"):  # Forge, #61: an app key never changes membership
+                self.ignored[e["seq"]] = "posted by an app (via); membership is CLI-only"
+                continue
             if self.charter is None:
                 why = charter_problems(e)
                 if not why:
                     new, why = apply_admin({}, e, e["owner"])
-                if not why and check_sig(e, self._file(new)) is not True:
+                if not why and check_sig(
+                        e, self._file(signers_for(new, e["owner"], NAMESPACE))) is not True:
                     why = "not signed by the owner key it admits"
+                if not why:
+                    why = self._anchor_problem(e)
                 if why:
                     self.ignored[e["seq"]] = why
                     continue
@@ -387,7 +424,25 @@ class Verifier:
             self._versions.append((e["seq"], new))
         self.state = state
 
+    def _anchor_problem(self, e):
+        """Assay, #61: a charter vouches for itself, so on its own it proves nothing; anyone
+        who can append could write one. Accept it only if this reader pinned its hash, or
+        its signature verifies against the reader's own allowed_signers (the old root moving
+        membership onto the ledger)."""
+        pin = get_pin()
+        if pin:
+            return None if pin == e["hash"] else (
+                f"charter {e['hash'][:16]} is not the one this reader pinned ({pin[:16]})")
+        if check_sig(e) is True:
+            return None
+        self.unconfirmed = e
+        return (f"charter by {e['owner']} is not signed by a key in this reader's "
+                f"{signers_path()} and isn't pinned: if it is genuine, confirm its hash with "
+                f"the owner and run 'baton pin {e['hash']}'")
+
     def _file(self, state):
+        if not state:
+            raise BatonError("internal: no signers to check against")
         if self._tmp is None:
             self._tmp = tempfile.TemporaryDirectory()
         key = signers_text(state)
@@ -414,9 +469,28 @@ class Verifier:
         if e is self.charter:
             return True
         st = self.state_for(e["seq"])
-        if not e.get("sig"):
+        if not e.get("sig") or not st:
+            if st is None:
+                return False
+            # Hallmark, #61: unsigned history from before the charter stays merely unsigned
+            # (verify --strict still fails on it); after the charter, unsigned is BAD.
+            return None if e["seq"] < self.charter["seq"] else False
+        sub = signers_for(st, e["from"], entry_namespace(e))
+        if not sub:
             return False
-        return check_sig(e, self._file(st))
+        if any(r["ca"] for r in sub.values()):
+            # Assay, #61: certificates expire, so check one as of the entry's own time. The
+            # author sets ts, so a CA-signed entry may not be dated before the entry it
+            # follows (5 minutes' slack for clocks): an expired certificate can't backdate.
+            prev = self.entries[e["seq"] - 2] if e["seq"] >= 2 else None
+            try:
+                t = _parse_ts(e["ts"])
+                if prev and (_parse_ts(prev["ts"]) - t).total_seconds() > 300:
+                    return False
+            except (KeyError, ValueError):
+                return False
+            return check_sig(e, self._file(sub), verify_time=t.strftime("%Y%m%d%H%M%SZ"))
+        return check_sig(e, self._file(sub))
 
     def members(self, at=None):
         return self.state if at is None else self.state_for(at + 1)
@@ -425,15 +499,12 @@ class Verifier:
         """Names that can sign now (CA patterns included), or None if unchartered."""
         if self.charter is None:
             return None
-        return {n for (n, ns) in self.state}
+        return {n for (n, ns), r in self.state.items() if r["key"]}
 
     def can_sign(self, name, ns):
         if self.charter is None:
             return True
-        for (n, s), r in self.state.items():
-            if s == ns and (n == name or (r["ca"] and fnmatch.fnmatchcase(name, n))):
-                return True
-        return False
+        return bool(signers_for(self.state, name, ns))
 
 
 _VERIFIERS = {}
@@ -441,7 +512,8 @@ _VERIFIERS = {}
 
 def verifier(entries):
     """A Verifier for this exact ledger state, built once per (length, head)."""
-    k = (os.path.realpath(home()), len(entries), entries[-1]["hash"] if entries else None)
+    k = (os.path.realpath(home()),
+         hashlib.sha256("".join(entry_hash(e) for e in entries).encode()).hexdigest())
     if k not in _VERIFIERS:
         _VERIFIERS.clear()
         _VERIFIERS[k] = Verifier(entries)
@@ -494,6 +566,7 @@ def pin_error(v, first_use=True):
     if pin is None:
         if first_use:
             set_pin(v.charter["hash"])
+            v.pinned_now = True
         return None
     if pin != v.charter["hash"]:
         return (f"charter #{v.charter['seq']} is {v.charter['hash'][:16]}, but this reader "
@@ -793,6 +866,53 @@ def membership_gate(e, entries):
     if not os.path.exists(key_path(e["from"], ns == MCP_NAMESPACE)):
         raise BatonError(f"no signing key for {e['from']} here; a chartered ledger accepts "
                          "only signed entries. Nothing was written")
+    why = local_key_problem(e["from"], ns, v) or dry_run_signature(e["from"], ns, v)
+    if why:
+        raise BatonError(why + ". Nothing was written")
+
+
+def dry_run_signature(name, ns, v):
+    """Mercator, #61: sign a throwaway message with the local key (or its certificate) and
+    check it against what the ledger lets ``name`` sign with, so a post that would verify
+    BAD (a certificate for another name, an expired one) is refused before it is written."""
+    sub = signers_for(v.state, name, ns)
+    if not sub:
+        return f"{name} has no key on this ledger"
+    probe = "baton membership check " + hashlib.sha256(os.urandom(16)).hexdigest()
+    sig = sign(name, probe, mcp=ns == MCP_NAMESPACE)
+    if not sig:
+        return f"no signing key for {name} here"
+    if check_sig({"from": name, "hash": probe, "sig": sig,
+                  **({"via": "mcp"} if ns == MCP_NAMESPACE else {})}, v._file(sub)):
+        return None
+    return (f"{name}'s local key" + (" and certificate" if os.path.exists(
+        key_path(name, ns == MCP_NAMESPACE) + "-cert.pub") else "")
+            + " don't verify as the member the ledger has for that name (wrong certificate "
+            "principal, an expired certificate, or a retired key): anything it signed would "
+            "verify BAD")
+
+
+def local_key_problem(name, ns, v):
+    """Mira, #61: the local key isn't the one the ledger has for (name, ns), so anything it
+    signs would verify BAD. Usually a rotation that posted but didn't finish swapping files."""
+    if v.charter is None or not (v.state.get((name, ns)) or {}).get("key") \
+            or v.state[(name, ns)]["ca"]:
+        return None  # unchartered, or signing through an org CA's certificate
+    kp = key_path(name, ns == MCP_NAMESPACE)
+    try:
+        mine = parse_pubkey(open(kp + ".pub", encoding="utf-8").read())
+    except (OSError, BatonError):
+        return f"can't read {kp}.pub to check it against the ledger's key for {name}"
+    want = v.state[(name, ns)]["key"]
+    if mine == want:
+        return None
+    nxt = next_key_path(name, ns == MCP_NAMESPACE) + ".pub"
+    if os.path.exists(nxt) and parse_pubkey(open(nxt, encoding="utf-8").read()) == want:
+        return (f"the ledger already has {name}'s rotated key ({fingerprint(want)}) but this "
+                f"machine still signs with the old one: run 'baton rotate --as {name}"
+                + (" --mcp" if ns == MCP_NAMESPACE else "") + "' to finish the swap")
+    return (f"{kp} ({fingerprint(mine)}) is not the key this ledger has for {name} "
+            f"({fingerprint(want)}): anything it signed would verify BAD")
 
 
 def ev_result(e):
@@ -1619,6 +1739,9 @@ def _post_admin(e, entries):
     if not os.path.exists(key_path(e["from"])):
         raise BatonError(f"no signing key for {e['from']}: membership entries are always "
                          "signed. Nothing was written")
+    why = local_key_problem(e["from"], NAMESPACE, verifier(entries))
+    if why:
+        raise BatonError(why + ". Nothing was written")
     e = append(e, require_sig=True)
     write_signers(load())
     print(render(e))
@@ -1665,6 +1788,14 @@ def cmd_charter(a):
     kp = key_path(a.as_)
     if not os.path.exists(kp + ".pub"):
         raise BatonError(f"no key for {a.as_}: run 'baton keygen --as {a.as_}' first")
+    bad, unsigned, _ = signature_report(entries)
+    if bad:
+        raise BatonError(f"entries {bad} already verify BAD; fix that before chartering (a "
+                         "charter can't be undone)")
+    if unsigned:
+        print(f"note: entries {unsigned} are unsigned. They stay unsigned after the charter: "
+              "verify passes, verify --strict fails on them. Every entry after the charter "
+              "must be signed.", file=sys.stderr)
     mine = {"name": a.as_, "ns": NAMESPACE,
             "key": parse_pubkey(open(kp + ".pub", encoding="utf-8").read())}
     members = [mine]
@@ -1689,42 +1820,74 @@ def cmd_remove(a):
     st = verifier(entries).state or {}
     ns = MCP_NAMESPACE if a.mcp else NAMESPACE
     r = st.get((a.name, ns))
+    r = r if r and r["key"] else None
     m = {"name": a.name, "ns": ns, **({"key": r["key"]} if r else {}),
          **({"ca": True} if r and r["ca"] else {})}
     _post_admin(_admin_entry(a, "REMOVE", [m]), entries)
 
 
+def next_key_path(name, mcp=False):
+    """Where a rotation puts the new key: always the key directory, never the legacy store."""
+    return os.path.join(keys_dir(), name + (".mcp" if mcp else "")) + ".next"
+
+
 def cmd_rotate(a):
-    """Rotate a key: a new key pair beside the old one, a ROTATE signed with the OLD key,
-    then the new key takes the old one's place (the old is kept as <key>.retired-<seq>)."""
+    """Rotate a key: a new key pair, a ROTATE signed with the OLD key, then the new key takes
+    the old one's place. Re-running finishes a rotation whose swap didn't happen (a crash
+    between the post and the swap): the ROTATE isn't posted twice."""
     entries = load()
     name = a.name or a.as_
     ns = MCP_NAMESPACE if a.mcp else NAMESPACE
+    nxt = next_key_path(name, a.mcp)
+    cur = (verifier(entries).state or {}).get((name, ns))
     if a.key:
-        _post_admin(_admin_entry(a, "ROTATE", [{"name": name, "ns": ns,
-                                                "key": _read_key(a.key)}]), entries)
+        new = _read_key(a.key)
+        if name == a.as_ and os.path.exists(nxt + ".pub") and cur and cur["key"] == new and \
+                parse_pubkey(open(nxt + ".pub", encoding="utf-8").read()) == new:
+            return _finish_rotation(name, a.mcp, None)
+        _post_admin(_admin_entry(a, "ROTATE", [{"name": name, "ns": ns, "key": new}]), entries)
         return
     if name != a.as_:
         raise BatonError("rotating another member's key needs --key <their new .pub>")
-    kp = key_path(a.as_, a.mcp)
-    nxt = kp + ".next"
     if not os.path.exists(nxt):
+        os.makedirs(keys_dir(), mode=0o700, exist_ok=True)
         r = _ssh_keygen(["-q", "-t", "ed25519", "-N", "", "-C", f"{name}@{ns}", "-f", nxt])
         if r.returncode:
             raise BatonError("ssh-keygen failed: " + r.stderr.decode().strip())
     new = parse_pubkey(open(nxt + ".pub", encoding="utf-8").read())
+    if cur and cur["key"] == new:
+        return _finish_rotation(name, a.mcp, None)  # posted before; only the swap is left
     e = _post_admin(_admin_entry(a, "ROTATE", [{"name": name, "ns": ns, "key": new}]),
                     entries)
-    retire_key(kp, e["seq"])
-    print(f"\n{kp} is now the new key; the old one is {kp}.retired-{e['seq']}")
+    _finish_rotation(name, a.mcp, e["seq"])
 
 
-def retire_key(kp, seq):
-    for suffix in ("", ".pub", "-cert.pub"):
-        if os.path.exists(kp + suffix):
-            os.replace(kp + suffix, f"{kp}.retired-{seq}{suffix}")
-    os.replace(kp + ".next", kp)
-    os.replace(kp + ".next.pub", kp + ".pub")
+def _finish_rotation(name, mcp, seq):
+    old = key_path(name, mcp)
+    target = os.path.join(keys_dir(), name + (".mcp" if mcp else ""))
+    had_cert = os.path.exists(old + "-cert.pub")
+    tag = seq if seq is not None else time.strftime("%Y%m%d%H%M%S")
+    retired = retire_key(old, target, tag)
+    print(f"\n{target} is now the new key"
+          + (f"; the old one is {retired}" if retired else
+             f"; the old one stays at {old} (the legacy store is never written)"))
+    if had_cert:
+        print("NOTE: the old key had an org CA certificate. The new key signs without one "
+              "until the CA issues a certificate for it (<key>-cert.pub).")
+
+
+def retire_key(old, target, tag):
+    """Swap <target>.next in as <target>. The old key is renamed <old>.retired-<tag> if it
+    lives in the key directory; one in the legacy ~/.baton/keys is left where it is."""
+    retired = None
+    if os.path.dirname(os.path.abspath(old)) == os.path.abspath(keys_dir()):
+        for suffix in ("", ".pub", "-cert.pub"):
+            if os.path.exists(old + suffix):
+                os.replace(old + suffix, f"{old}.retired-{tag}{suffix}")
+        retired = f"{old}.retired-{tag}"
+    os.replace(target + ".next", target)
+    os.replace(target + ".next.pub", target + ".pub")
+    return retired
 
 
 def cmd_members(a):
@@ -1737,12 +1900,16 @@ def cmd_members(a):
     st = v.members(a.at)
     since = {}
     for vseq, s_ in v._versions:
+        if a.at and vseq > a.at:
+            break
         for k, r in s_.items():
             if since.get(k, (None, None))[1] != r["key"]:
                 since[k] = (vseq, r["key"])
     print(f"owner {v.owner}; charter #{v.charter['seq']} {v.charter['hash']}"
           + (f"; as of #{a.at}" if a.at else ""))
     for (n, ns), r in sorted(st.items()):
+        if not r["key"]:
+            continue
         print(f"  {n} [{ns}]" + (" CA" if r["ca"] else "") + f" {fingerprint(r['key'])}"
               f" since #{since.get((n, ns), ('?',))[0]}")
     for k, w in v.ignored.items():
@@ -1952,9 +2119,16 @@ def cmd_verify(a):
     if v.charter is not None:
         print(f"membership: charter #{v.charter['seq']} {v.charter['hash'][:16]}, owner "
               f"{v.owner}, {len(v.state)} key(s); "
-              + (f"BROKEN: {pin_err}" if pin_err else f"pinned in {pin_path()}"))
+              + (f"BROKEN: {pin_err}" if pin_err else
+                 f"pinned NOW on first use: confirm {v.charter['hash']} with the owner"
+                 if v.pinned_now else f"pinned in {pin_path()}"))
     elif pin_err:
         print(f"membership: BROKEN: {pin_err}")
+    if v.unconfirmed is not None and v.charter is None:
+        print(f"membership: charter #{v.unconfirmed['seq']} NOT CONFIRMED here; it is not "
+              f"enforced and signatures are checked against {signers_path()}. If it is "
+              f"genuine, confirm its hash with the owner, then: baton pin "
+              f"{v.unconfirmed['hash']}")
     if v.ignored:
         print("membership entries IGNORED: " + "; ".join(f"#{k} {w}"
                                                        for k, w in v.ignored.items()))
