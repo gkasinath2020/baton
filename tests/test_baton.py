@@ -2966,15 +2966,31 @@ class JointApprovalBypass(BatonCase):
         self.assertIn("vetoed", r.stdout)
         self.assertNotEqual(r.returncode, 0)
 
-    def test_an_unsigned_nogo_does_not_veto(self):
+    def test_an_unsigned_nogo_holds_the_approval_until_settled(self):
+        # Mira, #65: it can't veto (a forger could), but it can't vanish either
         sys.path.insert(0, ROOT)
         import baton
         self.b = baton
         self.verdict("assay")
         self.verdict("hallmark")
-        self.raw({"from": "mira", "act": "NOGO", "to": ["forge"], "re": 1, "text": "forged",
+        self.raw({"from": "mira", "act": "NOGO", "to": ["forge"], "re": 1, "text": "unsigned",
                   "ref": {"sha": SHA, "pipeline": "1"}})
+        r = self.check()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("unverified NOGO from mira", r.stdout)
+        self.assertNotIn("vetoed", r.stdout)
+        self.verdict("mira")  # mira signs a GO: settled
         self.assertEqual(self.check().returncode, 0)
+
+    def test_a_go_its_author_corrected_does_not_count(self):
+        self.verdict("assay")
+        self.verdict("hallmark")
+        go = self.ledger()[-1]["seq"]
+        self.post("--as", "hallmark", "--to", "forge", "--act", "CORRECT", "--re", str(go),
+                  "--text", "withdrawn: missed a failing test")
+        r = self.check()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("has 1 valid", r.stdout)
 
     def test_only_the_nogo_author_can_correct_it_away(self):
         self.verdict("assay")

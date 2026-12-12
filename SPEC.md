@@ -319,6 +319,10 @@ A REQUEST can ask for a joint approval:
 - **Only signed CLI verdicts count, in both directions.** An unsigned verdict, or one posted
   by an app, neither votes, vetoes nor lifts a veto. A CORRECT lifts a NOGO only if the
   NOGO's author posted it, signed, from the CLI.
+- **An unverified NOGO holds the approval.** An unverified NOGO from a named approver can't
+  veto, because a forger could post one. It can't vanish either: `check-go --request` says
+  "held" until that approver signs a verdict from the CLI or CORRECTs it. A GO its author
+  CORRECTed doesn't count.
 - **Closing.** The REQUEST stays open until N valid GOs are in and no veto stands.
 - **Acting on it.** `check-go --request R --sha S` says OK only then. A plain `check-go N` on
   one of the GOs refuses and points at `--request`: one vote is never enough on its own. That

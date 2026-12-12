@@ -1407,8 +1407,8 @@ def _closed_by(entries, poster_ok):
         closed.add(s)
     for r in entries:
         if r["act"] == "REQUEST" and r.get("needs") and r["seq"] not in closed:
-            gos, vetoes = joint_verdicts(r, r["ref"]["sha"], entries)
-            if not vetoes and len(gos) >= r["needs"]["n"]:
+            gos, vetoes, held = joint_verdicts(r, r["ref"]["sha"], entries)
+            if not vetoes and not held and len(gos) >= r["needs"]["n"]:
                 closed.add(r["seq"])
     return closed
 
@@ -1435,14 +1435,19 @@ def joint_verdicts(req, sha, entries):
     withdrawn_by_author = {e["re"] for e in entries if e["act"] == "CORRECT"
                            and e.get("re") in by and by[e["re"]]["from"] == e["from"]
                            and not e.get("via") and v.check(e) is True}
-    gos, vetoes = {}, {}
+    gos, vetoes, unverified = {}, {}, {}
     for e in entries:
         if e["seq"] <= req["seq"] or e["act"] not in VERDICTS or e["from"] not in approvers:
             continue
         if (e.get("ref") or {}).get("sha") != sha or nearest_request(e, by) != req["seq"]:
             continue
         if e.get("via") or v.check(e) is not True:
-            continue  # Assay, #65: an unsigned or app verdict neither votes nor lifts a veto
+            # Assay, #65: an unsigned or app verdict neither votes nor lifts a veto. Mira,
+            # #65: but an unverified NOGO from a named approver holds the approval (below)
+            if e["act"] == "NOGO" and e["seq"] not in withdrawn_by_author:
+                unverified[e["from"]] = e
+            continue
+        unverified.pop(e["from"], None)  # a later signed verdict from them settles it
         if e["act"] == "GO":
             gos[e["from"]] = e
             vetoes.pop(e["from"], None)
@@ -1450,7 +1455,7 @@ def joint_verdicts(req, sha, entries):
             vetoes[e["from"]] = e
             gos.pop(e["from"], None)
     vetoes = {k: x for k, x in vetoes.items() if x["seq"] not in withdrawn_by_author}
-    return gos, vetoes
+    return gos, vetoes, unverified
 
 
 def check_joint(rseq, sha, entries, remote_head=None):
@@ -1462,7 +1467,12 @@ def check_joint(rseq, sha, entries, remote_head=None):
         return f"#{rseq} is not a REQUEST with --needs", []
     if req["ref"]["sha"] != sha:
         return f"#{rseq} asks for approval of {req['ref']['sha']}, not {sha}", []
-    gos, vetoes = joint_verdicts(req, sha, entries)
+    gos, vetoes, held = joint_verdicts(req, sha, entries)
+    if held:  # Mira, #65: fail closed on the approval, not on the veto
+        return ("held: " + "; ".join(
+            f"#{x['seq']} is an unverified NOGO from {k} (unsigned, a bad signature, or via "
+            f"an app): {k} must sign a verdict from the CLI here, or CORRECT it"
+            for k, x in sorted(held.items())), [])
     if vetoes:
         return ("vetoed: " + "; ".join(f"NOGO #{v['seq']} from {k} stands (until {k} posts a "
                                        f"GO on {sha[:12]} in this thread or CORRECTs it)"
@@ -1480,6 +1490,11 @@ def check_joint(rseq, sha, entries, remote_head=None):
         return (f"#{rseq} needs {n} GOs from {', '.join(req['needs']['approvers'])}; has "
                 f"{len(good)} valid" + (f" ({', '.join(g['from'] for g in good)})" if good else "")
                 + f"; waiting on {', '.join(missing)}"
+                + "".join(f"\n  #{x['seq']} from {x['from']} answers REQUEST "
+                          f"#{nearest_request(x, by)}, not #{rseq}: it doesn't count here"
+                          for x in entries if x["act"] in VERDICTS and x["from"] in missing
+                          and (x.get("ref") or {}).get("sha") == sha
+                          and nearest_request(x, by) not in (rseq, None))
                 + ("".join("\n  " + w for w in why)), good)
     return None, good
 
