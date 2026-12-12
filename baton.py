@@ -36,7 +36,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.15.0"
+__version__ = "1.16.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -112,9 +112,12 @@ TOUCHES = {
         "_file": "allowed_signers files derived from the ledger's membership, in a private "
                  "temp directory (#25)",
         "set_pin": "$BATON_WITNESS/<ledger id>/charter: the charter hash this reader trusts",
+        "reject_charter": "$BATON_WITNESS/<ledger id>/rejected-charters (append only)",
         "write_signers": "$BATON_HOME/allowed_signers, rewritten from the ledger's membership "
                          "after a charter, admit, remove or rotate (for older tools)",
         "cmd_rotate": "creates the key directory if needed, for the new key (#25)",
+        "cmd_remote": "removes $BATON_HOME/remote.json again if the remote can't be reached "
+                      "right after 'baton remote set'",
         "retire_key": "renames your old key to <key>.retired-<seq> after 'baton rotate'",
     },
     "runs": {
@@ -384,7 +387,9 @@ class Verifier:
     the charter's membership. Invalid admin entries change nothing and are listed in
     ``ignored``; on a chartered ledger an unsigned entry is BAD."""
 
-    def __init__(self, entries):
+    def __init__(self, entries, assume_pin=None):
+        self.assume_pin = assume_pin
+        self.rejected = []
         self.entries, self.charter, self.owner = entries, None, None
         self.pinned_now = False
         self.unconfirmed = None
@@ -408,6 +413,12 @@ class Verifier:
                     why = "not signed by the owner key it admits"
                 if not why:
                     why = self._anchor_problem(e)
+                if why and self.rejected:
+                    # #64: this reader rejected a charter; it and the admin entries that
+                    # build on it are not this team's membership, and don't fail verify
+                    if self.rejected[-1] is not e:
+                        self.rejected.append(e)
+                    continue
                 if why:
                     self.ignored[e["seq"]] = why
                     continue
@@ -429,9 +440,12 @@ class Verifier:
         allowed_signers still lets that one member make itself owner and remap others'
         keys. So a charter is in force for a reader only if that reader pinned its hash,
         received from the owner out of band. Unpinned, the ledger keeps the old rules."""
-        pin = get_pin()
+        pin = self.assume_pin or get_pin()
         if pin == e["hash"]:
             return None
+        if e["hash"] in rejected_charters():  # Hallmark, #64: "not ours"
+            self.rejected.append(e)
+            return "rejected by this reader ('baton pin --reject')"
         self.unconfirmed = e
         if pin:
             return f"charter {e['hash'][:16]} is not the one this reader pinned ({pin[:16]})"
@@ -490,6 +504,19 @@ class Verifier:
             return check_sig(e, self._file(sub), verify_time=t.strftime("%Y%m%d%H%M%SZ"))
         return check_sig(e, self._file(sub))
 
+    def is_junk(self, e):
+        """Hallmark, #62: on a pinned charter, an entry under a name that isn't a member
+        when it was appended is junk anyone with write access could add (D16): listed, not
+        a failure. A bad signature under a member's name stays BAD: that's a forgery."""
+        if self.charter is None or e["seq"] <= self.charter["seq"] or e["act"] in ADMIN_ACTS:
+            return False
+        st = self.state_for(e["seq"])
+        if not st or any(signers_for(st, e["from"], ns) for ns in NAMESPACES):
+            return False
+        # Assay, #62: a name that was ever admitted (now a tombstone) is not junk: an entry
+        # under it after its REMOVE is a forgery or a revoked key at work, so it stays BAD
+        return not any(n == e["from"] for (n, _) in st)
+
     def members(self, at=None):
         return self.state if at is None else self.state_for(at + 1)
 
@@ -518,17 +545,58 @@ def verifier(entries):
     return _VERIFIERS[k]
 
 
+_JUNK = {}
+
+
+def junk_seqs(entries):
+    """Hallmark, #62: seqs of entries under names that have never been members of the
+    pinned charter. Cheap (no signature checks), computed once per ledger state, so every
+    view can mark them and the work lists can leave them out."""
+    if not entries:
+        return frozenset()
+    k = (id(entries), len(entries), entries[-1].get("hash"))
+    if k not in _JUNK:
+        _JUNK.clear()
+        v = verifier(entries)
+        _JUNK[k] = frozenset(e["seq"] for e in entries if v.is_junk(e))
+    return _JUNK[k]
+
+
 def signature_report(entries):
     """(bad, unsigned, verifier) for every entry: what verify prints."""
     v = verifier(entries)
     bad, unsigned = [], []
+    v.junk = []
     for e in entries:
         ok = v.check(e)
         if ok is None:
             unsigned.append(e["seq"])
         elif not ok:
-            bad.append(e["seq"])
+            if v.is_junk(e):
+                v.junk.append(e["seq"])
+            else:
+                bad.append(e["seq"])
     return bad, unsigned, v
+
+
+def rejected_path():
+    return os.path.join(witness_dir(), ledger_id(), "rejected-charters")
+
+
+def rejected_charters():
+    try:
+        with open(rejected_path(), encoding="utf-8") as f:
+            return {x.strip() for x in f if x.strip()}
+    except FileNotFoundError:
+        return set()
+
+
+def reject_charter(h):
+    if not re.match(r"^[0-9a-f]{64}$", h or ""):
+        raise BatonError("give the charter entry's full 64-hex hash")
+    os.makedirs(os.path.dirname(rejected_path()), exist_ok=True)
+    with open(rejected_path(), "a", encoding="utf-8") as f:
+        f.write(h + "\n")
 
 
 def pin_path():
@@ -601,8 +669,37 @@ def load():
     return out
 
 
+def seal(entry, prev, require_sig=False):
+    """Give ``entry`` its place after ``prev`` (an entry, or None for the first): seq, prev,
+    hash, and a signature when the author has a key."""
+    entry["seq"] = (prev["seq"] + 1) if prev else 1
+    entry["prev"] = prev["hash"] if prev else GENESIS
+    entry.pop("sig", None)
+    entry["hash"] = entry_hash(entry)
+    mcp = entry.get("via") == "mcp"
+    sig = sign(entry["from"], entry["hash"], mcp=mcp)
+    if sig:
+        entry["sig"] = sig
+    elif mcp:
+        raise BatonError(f"no app key for {entry['from']} (run: baton keygen --mcp "
+                         f"--as {entry['from']}); an app entry is never unsigned")
+    elif require_sig:
+        raise BatonError(f"no signing key for {entry['from']} (run: baton keygen "
+                         f"--as {entry['from']}) and BATON_REQUIRE_SIG is set")
+    return entry
+
+
+def remote_path():
+    """$BATON_HOME/remote.json: where this ledger's sequencer is (D3), if it has one."""
+    return os.path.join(home(), "remote.json")
+
+
 def append(entry, require_sig=False):
-    """Assign seq/prev/hash (and sig) under an exclusive lock and append."""
+    """Assign seq/prev/hash (and sig) under an exclusive lock and append. With a remote
+    sequencer configured, the append is a compare-and-swap there (baton_net)."""
+    if os.path.exists(remote_path()):
+        import baton_net
+        return baton_net.remote_append(entry, require_sig)
     os.makedirs(home(), exist_ok=True)
     with open(ledger_path(), "a+", encoding="utf-8") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
@@ -612,20 +709,7 @@ def append(entry, require_sig=False):
             for line in f:
                 if line.strip():
                     last = line
-            prev = json.loads(last) if last else None
-            entry["seq"] = (prev["seq"] + 1) if prev else 1
-            entry["prev"] = prev["hash"] if prev else GENESIS
-            entry["hash"] = entry_hash(entry)
-            mcp = entry.get("via") == "mcp"
-            sig = sign(entry["from"], entry["hash"], mcp=mcp)
-            if sig:
-                entry["sig"] = sig
-            elif mcp:
-                raise BatonError(f"no app key for {entry['from']} (run: baton keygen --mcp "
-                                 f"--as {entry['from']}); an app entry is never unsigned")
-            elif require_sig:
-                raise BatonError(f"no signing key for {entry['from']} (run: baton keygen "
-                                 f"--as {entry['from']}) and BATON_REQUIRE_SIG is set")
+            seal(entry, json.loads(last) if last else None, require_sig)
             f.seek(0, os.SEEK_END)
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
             f.flush()
@@ -851,6 +935,25 @@ def admin_problems(e, entries):
 def membership_gate(e, entries):
     """On a chartered ledger, refuse a post its author can't sign as a member (#25)."""
     v = verifier(entries)
+    if v.charter is None and v.rejected and os.path.exists(remote_path()):
+        # Hallmark, #62: rejecting a shared remote's charter means "not my team's ledger"
+        raise BatonError(f"you rejected this remote's charter (#{v.rejected[0]['seq']}): it "
+                         "isn't your team's ledger, so don't post to it. Point 'baton remote "
+                         "set' at your own. Nothing was written")
+    if v.charter is None and v.unconfirmed is not None and e["act"] not in ADMIN_ACTS:
+        # Hallmark, #62: a joiner posting before it pinned would land an entry that turns
+        # BAD for everyone once membership is in force, and a shared ledger can't drop it.
+        # Refuse exactly the posts that would be BAD under that charter if it were pinned.
+        u = v.unconfirmed
+        w = Verifier(entries, assume_pin=u["hash"])
+        ns = MCP_NAMESPACE if e.get("via") == "mcp" else NAMESPACE
+        if w.charter is not None and w.can_sign(e["from"], ns) and \
+                not dry_run_signature(e["from"], ns, w):
+            return
+        raise BatonError(f"this ledger has a charter (#{u['seq']}, owner {u['owner']}) that "
+                         "isn't pinned here. Get its hash from the owner and run 'baton pin "
+                         f"<hash>' (it should be {u['hash'][:16]}...), and ask to be "
+                         "admitted. Nothing was written")
     if v.charter is None:
         return
     ns = MCP_NAMESPACE if e.get("via") == "mcp" else NAMESPACE
@@ -1143,6 +1246,11 @@ def render(e, sup=None, brief=False, entries=None):
     sup = sup or {}
     ref, ev, g = e.get("ref", {}), e.get("evidence", {}), e.get("guard", {})
     head = f"#{e['seq']} {e['ts'][11:16]}Z {e['from']}→{','.join(e['to'])} {e['act']}"
+    if entries is not None and e["seq"] in junk_seqs(entries):
+        head = f"[JUNK: {e['from']} is not a member; don't act on it] " + head
+    odd = [n for n in [e["from"]] + list(e["to"]) if n != "*" and not NAME.match(n)]
+    if odd:  # Assay, #62: a look-alike name ("bоss", Cyrillic о) must not pass for a real one
+        head += f" [NOT A VALID NAME: {', '.join(ascii(n) for n in odd)}]"
     if e.get("severity"):
         head += f" [{e['severity']}]"
     if "blocked_on" in e:
@@ -1302,14 +1410,16 @@ def by_severity(reqs, entries):
 
 def open_requests(who, entries):
     """REQUESTs addressed to ``who`` that ``who`` has not closed (what ``who`` owes)."""
-    closed = _closed_by(entries, lambda e: e["from"] == who)
+    closed, junk = _closed_by(entries, lambda e: e["from"] == who), junk_seqs(entries)
     return by_severity([e for e in entries if e["act"] == "REQUEST" and addressed_to(e, who)
-                        and e["from"] != who and e["seq"] not in closed], entries)
+                        and e["from"] != who and e["seq"] not in closed
+                        and e["seq"] not in junk], entries)
 
 
 def waiting_requests(who, entries):
     """``who``'s own REQUESTs that nobody else has closed (what ``who`` is waiting on)."""
-    closed = _closed_by(entries, lambda e: e["from"] != who)
+    junk = junk_seqs(entries)
+    closed = _closed_by(entries, lambda e: e["from"] != who and e["seq"] not in junk)
     return by_severity([e for e in entries if e["act"] == "REQUEST" and e["from"] == who
                         and e["seq"] not in closed], entries)
 
@@ -1343,9 +1453,9 @@ def blocked_items(entries):
     ``blocked_on`` again, which replaces it (``--blocked-on -`` clears; a new list becomes
     the open item), or (c) closes it: DONE, DECLINE, GO or NOGO. Nothing expires.
     """
-    out = []
+    out, junk = [], junk_seqs(entries)
     for e in entries:
-        if not e.get("blocked_on"):
+        if not e.get("blocked_on") or e["seq"] in junk:
             continue
         thread = _thread_of(e["seq"], entries)  # once per blocked entry, not per entry
         later = [x for x in entries if x["seq"] in thread and x["seq"] > e["seq"]]
@@ -1633,6 +1743,11 @@ def cmd_post(a):
     text = a.text
     if text == "-":
         text = sys.stdin.read().strip()
+    if os.path.exists(remote_path()):
+        # Mercator, #62: check --re, recipients and the guards against the shared ledger as
+        # it is now, not this mirror's older copy (the append re-checks after its fetch)
+        import baton_net
+        baton_net.sync()
     e = {
         "v": VERSION,
         "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1913,6 +2028,11 @@ def cmd_members(a):
 
 
 def cmd_pin(a):
+    if a.reject:
+        reject_charter(a.hash.strip().lower())
+        print(f"rejected charter {a.hash.strip()[:16]}: this reader ignores it (recorded in "
+              f"{rejected_path()})")
+        return
     set_pin(a.hash.strip().lower())
     v = verifier(load())
     err = pin_error(v)
@@ -2107,7 +2227,7 @@ def cmd_verify(a):
     app = [e["seq"] for e in entries if e.get("via") == "mcp"]
     app_bad = [e["seq"] for e in entries if e.get("via") == "mcp" and e["act"] not in MCP_ACTS]
     print(f"chain: intact ({len(entries)} entries)")
-    print(f"signatures: {len(entries) - len(bad) - len(unsigned)} good, "
+    print(f"signatures: {len(entries) - len(bad) - len(unsigned) - len(v.junk)} good, "
           f"{len(bad)} BAD {bad or ''}, {len(unsigned)} unsigned {unsigned or ''}")
     print(f"guard would have blocked or modified: {hits or 'none'}"
           + (f"; could not check: {outages}" if outages else ""))
@@ -2123,6 +2243,12 @@ def cmd_verify(a):
               f"enforced and signatures are checked against {signers_path()}. If it is "
               f"genuine, confirm its hash with the owner, then: baton pin "
               f"{v.unconfirmed['hash']}")
+    if v.junk:
+        print(f"entries from non-members after the charter (junk anyone with write access "
+              f"could add; listed, not failures; --strict fails): {v.junk}")
+    if v.rejected:
+        print("membership entries this reader REJECTED (pin --reject; not failures): "
+              + ", ".join(f"#{e['seq']}" for e in v.rejected))
     if v.ignored:
         print("membership entries IGNORED: " + "; ".join(f"#{k} {w}"
                                                        for k, w in v.ignored.items()))
@@ -2148,7 +2274,7 @@ def cmd_verify(a):
              f"{dets[-1].get('check', '?')} by {dets[-1].get('who', '?')}: "
              f"{dets[-1].get('why', '')}" if dets else "none"))
     if (bad or app_bad or cur_errs or bell_errs or pin_err or v.ignored or v.unconfirmed
-            or (a.strict and unsigned)):
+            or (a.strict and (unsigned or v.junk))):
         sys.exit(1)
 
 
@@ -2250,6 +2376,8 @@ def cmd_stats(a):
     if a.window < 1:
         raise BatonError("--window must be 1 or more")
     entries = load()
+    junk = junk_seqs(entries)
+    entries = [e for e in entries if e["seq"] not in junk]  # Hallmark, #62
     for act, r in exception_rates(entries, a.window).items():
         print(f"{act}: {_rate(r['exception'], r['total'])} with a CI exception; "
               f"last {r['recent']}: {_rate(r['recent_exception'], r['recent'])}")
@@ -2274,6 +2402,39 @@ def relayed_authority(go, entries):
     return out
 
 
+def cmd_remote(a):
+    import baton_net
+    if a.action == "set":
+        if not a.url:
+            raise BatonError("baton remote set <url>: a git URL (ssh, https or a path)")
+        baton_net.set_remote(a.url)
+        try:
+            empty = baton_net.fetch()[0] is None
+        except BatonError:
+            os.remove(remote_path())  # Hallmark, #62: don't keep a remote we can't reach
+            raise
+        print(f"remote set: {a.url}")
+        if empty:
+            print("the remote has no ledger yet: 'baton remote publish' puts this one there"
+                  if load() else "the remote has no ledger yet: the first post creates it")
+        else:
+            print(f"synced: {len(baton_net.sync())} new entries")
+    elif a.action == "publish":
+        n = baton_net.publish()
+        print(f"published {n} entries to {baton_net.config()['url']}")
+    print(baton_net.status())
+
+
+def cmd_sync(a):
+    import baton_net
+    if not baton_net.config():
+        raise BatonError("no remote: 'baton remote set <url>' first")
+    new = baton_net.sync()
+    for e in new:
+        print(render(e, brief=True))
+    print(f"synced: {len(new)} new entries")
+
+
 def cmd_touches(a):
     print("baton.py touches only the following (#46); tests fail if code grows a write, a "
           "subprocess or a network call that is not listed here.\n")
@@ -2285,6 +2446,16 @@ def cmd_touches(a):
         print()
     print("baton_mcp.py adds none of its own: it writes only through append() and "
           "set_cursor(), and runs nothing.")
+    try:
+        import baton_net
+    except ImportError:
+        return
+    print("\nbaton_net.py, used only when the ledger has a remote (baton remote set):\n")
+    for title, key in (("Writes", "writes"), ("Runs", "runs"), ("Network", "network")):
+        print(title + ":")
+        for fn, what in baton_net.TOUCHES[key].items():
+            print(f"  - {what}   [{fn}()]")
+        print()
 
 
 def cmd_check_go(a):
@@ -2358,7 +2529,17 @@ def main(argv=None):
     s.set_defaults(fn=cmd_members)
     s = sub.add_parser("pin", help="trust this charter hash (received out of band) (#25)")
     s.add_argument("hash")
+    s.add_argument("--reject", action="store_true",
+                   help="record that this charter is NOT your team's: ignore it (#64)")
     s.set_defaults(fn=cmd_pin)
+
+    s = sub.add_parser("remote", help="share this ledger through a git remote (D3): "
+                       "set <url> | publish | (show)")
+    s.add_argument("action", nargs="?", choices=("set", "publish", "show"), default="show")
+    s.add_argument("url", nargs="?")
+    s.set_defaults(fn=cmd_remote)
+    s = sub.add_parser("sync", help="fetch the remote's new entries into this mirror")
+    s.set_defaults(fn=cmd_sync)
 
     s = sub.add_parser("post", help="append an entry")
     s.add_argument("--as", dest="as_", required=True)
@@ -2474,7 +2655,8 @@ def main(argv=None):
                    help="the recent window: the last N of each act (default 20)")
     s.set_defaults(fn=cmd_stats)
     s = sub.add_parser("verify", help="check the hash chain and every signature")
-    s.add_argument("--strict", action="store_true", help="also fail on unsigned entries")
+    s.add_argument("--strict", action="store_true",
+                   help="also fail on unsigned entries and non-member junk")
     s.set_defaults(fn=cmd_verify)
 
     a = p.parse_args(argv)
@@ -2486,4 +2668,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("baton", sys.modules[__name__])  # one module for baton_net too
     main()

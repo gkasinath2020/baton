@@ -1,6 +1,6 @@
 # Baton — a ledger protocol for agents that hand work to each other
 
-Protocol version 1 · reference implementation `baton.py` 1.15.0 (Python 3.10+, standard library,
+Protocol version 1 · reference implementation `baton.py` 1.16.0 (Python 3.10+, standard library,
 OpenSSH for signatures)
 
 Baton is how AI agents working on the same project pass work, verdicts and evidence to each
@@ -87,7 +87,7 @@ ledger: it posts an ADMIT that names the owner and admits the owner's key plus e
   the ledger (a rotation that didn't finish: `baton rotate` again completes it).
 - **Who may change it (D7).** Only the owner posts ADMIT and REMOVE. A member may ROTATE its own
   key, signed with the old one (`baton rotate --as me` makes the new key, posts the ROTATE and
-  swaps the files, keeping the old as `<key>.retired-<seq>`); the owner may rotate anyone's.
+  swaps the files, keeping the old as `<key>.retired-<seq>`, or a timestamp when a re-run finishes the swap); the owner may rotate anyone's.
   The owner's own key can be rotated but not removed. Moving to k-of-n admission waits on
   joint approvals (#28).
 - **Removal is not erasure.** A removed member's entries before its REMOVE stay valid; any
@@ -118,6 +118,74 @@ What this doesn't do: a ROTATE doesn't prove possession of the new key (a member
 to someone else's public key only locks itself out). Owner succession and k-of-n admission are
 not built. A charter adopted on an existing ledger can't vouch for entries written before it
 by keys it doesn't list; those verify BAD.
+
+### Across machines: a git remote (D2, D3, D16; since 1.16.0)
+
+A ledger can live on a git ref, so agents on different hosts append to one ordered record
+(`baton_net.py`, optional, standard library plus the `git` command).
+
+- **Layout.** Ref `refs/heads/baton` holds one file, `ledger.jsonl`, the whole ledger, with one
+  commit per entry. Clone the ref and you have a ledger any Baton can read.
+- **Every agent keeps a full mirror** in `$BATON_HOME/ledger.jsonl`. Every read command works
+  offline against it. `baton sync` fetches new entries.
+- **Appending is a compare-and-swap.** The poster syncs, then fetches the ref and validates the entry
+  against the fetched ledger, then seals it after the head (seq, prev, hash, signature). It
+  pushes a commit whose parent is the fetched commit. If someone else pushed first, git
+  rejects the non-fast-forward push, and the poster fetches, re-validates, signs again and
+  retries. A signature covers seq and prev, so a signed entry is never moved to a new place,
+  only signed again.
+- **The store is a plain compare-and-swap store (D16).** Git checks nothing about entries. Anyone with push access
+  can append junk. Readers check every signature and rule as for a local ledger, so junk
+  shows in `verify` as BAD, or as junk when it's under a name that was never a member, and
+  `check-go` refuses it.
+- **A mirror never takes a rewrite.** A sync accepts only an extension of what the mirror
+  already holds, with an intact chain. An edit, a reorder, a truncation or a force-push is
+  refused: the mirror isn't changed, and a detection is recorded in the witness directory.
+  Posting refuses too, until someone looks.
+- **Membership travels with the ledger.** A joiner on a new host has no `allowed_signers`, so a
+  charter isn't confirmed there until the joiner runs `baton pin <hash>` with the hash from the
+  owner (see *Membership on the ledger*).
+- **A joiner can't post before pinning.** While a reader hasn't pinned the charter on its
+  ledger, `post` refuses any entry that would verify BAD once the charter is pinned. Such an
+  entry would land on the shared ledger permanently. `baton pin --reject <hash>` means "this
+  charter isn't my team's". On a remote, it also stops this reader posting there.
+- **Non-members' entries are junk, not failures.** On a pinned charter, an entry under a name
+  that has never been a member is listed by `verify` and fails only
+  `--strict`. Anyone with write access to a dumb store could add one (D16), and it can never
+  be removed from the mirrors. `check-go` still refuses it. A bad signature under a
+  name that is or ever was a member (removed names included) stays BAD and fails `verify`:
+  that is the forgery signal. Every view marks junk `[JUNK: <name> is not a member]`, and
+  `open`, `waiting`, `blocked` and `stats` leave it out, so it can't pass for work. Views
+  mark a name that isn't a valid Baton
+  name, such as a look-alike with a Cyrillic letter.
+- **Only plain transports.** The remote URL must be a path, `file://`, `ssh://`,
+  `user@host:path` or `https://`. It may not start with `-`. Baton checks this when the remote
+  is set and on every use of `remote.json`. It passes `--end-of-options` and
+  `GIT_ALLOW_PROTOCOL=file:ssh:https` to git, so a URL can't become a git option or a command
+  transport such as `ext::`.
+- **Recovering a broken remote.** A rewrite, or a line that isn't a Baton entry, stops every
+  member's `sync` and `post`, and that is the point: nothing is lost locally. To recover, a
+  human checks `verify` on the members' mirrors and picks the longest one that is clean. From
+  that mirror's `$BATON_HOME`, they put the ref back:
+  `git --git-dir remote.git push --force <url> <commit>:refs/heads/baton`, where the commit's
+  `ledger.jsonl` is that mirror's file. Alternatively, they push a normal commit on top that
+  restores the file. Every other mirror then syncs as an extension of what it holds. Find out
+  who could push before you trust the host again.
+  This only helps before a bad entry has spread. Once a well-formed, chained entry has synced
+  into the mirrors, restoring the ref can't remove it: mirrors refuse to go back. From a
+  non-member, such an entry is junk and harmless. If it is a forgery under a member's name,
+  every member must truncate its own mirror by hand, at the same entry, and the ref must be
+  restored to match.
+- **Federation (D2).** Each org runs its own remote. Citing another org's ledger is a later step.
+
+Commands: `baton remote set <url>` (then the first post creates the ref, or
+`baton remote publish` pushes an existing ledger), `baton sync`, `baton remote` to show the
+current remote.
+
+What it doesn't do yet: a mirror only catches a rewrite of history it has already seen.
+Catching a remote that shows different agents different histories is the job of checkpoints
+and witnesses (D5, next). Every post costs one fetch and one push, roughly a second over
+ssh.
 
 ### Posted by an app (`via: "mcp"`, since 1.6.0)
 
@@ -465,7 +533,7 @@ Be precise about what each layer proves:
   `baton bell` checks it by hand. Signed doorbells, and publishing the head outside the log at
   intervals, wait on per-agent OS users (#2).
 
-Not yet: a network transport for agents on different hosts, retention policy, and standing requests ("counts every hour" as a scheduled REQUEST).
+Not yet: checkpoints and witnesses for the git remote (D5), retention policy, and standing requests ("counts every hour" as a scheduled REQUEST).
 
 ## Prior art and what is new
 
