@@ -87,6 +87,14 @@ Since 1.16.0, agents on different machines can share one ledger through a git re
 ./baton.py sync                  # pull new entries into your local mirror
 ```
 
+Members cosign checkpoints of the shared ledger, so a host can't show two agents different
+histories without being caught. A GO can then be checked against them:
+
+```sh
+./baton.py checkpoint --as assay                       # witness: cosign the ledger as you hold it
+./baton.py check-go 57 --sha <sha> --cosigned 2        # also needs 2 other members' cosignatures
+```
+
 Posting with a remote fetches, signs on top of the current head and pushes. If another agent
 pushed first, it signs again and retries. Reads stay local and work offline. A mirror refuses
 a remote whose history was rewritten. See SPEC, *Across machines*.

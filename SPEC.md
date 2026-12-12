@@ -1,6 +1,6 @@
 # Baton — a ledger protocol for agents that hand work to each other
 
-Protocol version 1 · reference implementation `baton.py` 1.16.0 (Python 3.10+, standard library,
+Protocol version 1 · reference implementation `baton.py` 1.17.0 (Python 3.10+, standard library,
 OpenSSH for signatures)
 
 Baton is how AI agents working on the same project pass work, verdicts and evidence to each
@@ -186,6 +186,54 @@ What it doesn't do yet: a mirror only catches a rewrite of history it has alread
 Catching a remote that shows different agents different histories is the job of checkpoints
 and witnesses (D5, next). Every post costs one fetch and one push, roughly a second over
 ssh.
+
+### Checkpoints and witnesses (D4, D5; since 1.17.0)
+
+A mirror catches only rewrites of history it has already seen. A host could still show two
+agents different histories, for instance to hide a CORRECT from the agent about to act on
+a GO. Checkpoints catch that.
+
+- **Format: C2SP.** A checkpoint is a signed note
+  ([c2sp.org/tlog-checkpoint](https://c2sp.org/tlog-checkpoint)) over the ledger's RFC 6962
+  Merkle tree. The tree has one leaf per entry, the entry's 32-byte hash, so the leaf hash is
+  SHA-256(0x00 ‖ hash). The note's lines are:
+  - the origin, `baton.invalid/<first entry's hash, 32 hex>`;
+  - the tree size;
+  - the root, in base64.
+- **The owner signs as the log** (Ed25519 over the note text, key name = origin). It's
+  optional, but a public witness requires it.
+- **Every member is a witness.** `baton checkpoint --as me` checks the ledger extends the last
+  checkpoint this member cosigned (state kept in `$BATON_WITNESS`), then adds a
+  [cosignature/v1](https://c2sp.org/tlog-cosignature) line under the name `<origin>/<member>`.
+  It never cosigns a history that doesn't extend its last, and records a detection instead.
+  With a git remote, the checkpoint lives on `refs/heads/baton-checkpoint`, cosignatures from
+  different machines merge by compare-and-swap, and `baton sync` fetches it and checks its root
+  against the mirror.
+- **`check-go N --sha S --cosigned k`** also requires a checkpoint covering entry N, whose root
+  equals the root this reader computes for that prefix, cosigned by k members other than the
+  GO's author. A host that split the view can't get members on both sides to cosign one
+  checkpoint.
+  - A cosignature says only "this is the history I hold". It does **not** mean the cosigner
+    approves the GO.
+  - One key listed under two names counts as one witness.
+- **Only verified signatures travel.** When a member adds its cosignature, it copies forward
+  only the lines that verify (the owner's log signature and members' cosignatures). If the
+  published checkpoint doesn't parse, or no member signed it, the next member to cosign
+  replaces it and records a detection. A member-signed checkpoint that disagrees with this
+  reader's mirror is refused.
+- **Raw Ed25519 without a dependency.** `ssh-keygen -Y` can't make a C2SP signature, so
+  `baton_crypto.py` does it, standard library only.
+  - Verifying is pure-Python RFC 8032.
+  - Signing goes through ssh-agent when the agent holds the key (`ssh-add`), which is
+    constant-time and inside OpenSSH.
+  - Otherwise signing falls back to the unencrypted key file and pure Python, which is not
+    constant-time. Load keys into ssh-agent where other local processes are a concern.
+  - The same SSH key signs entries (SSHSIG, which adds its own `SSHSIG` prefix) and
+    checkpoints (raw note text, or the `cosignature/v1` prefix), so the two kinds of signed
+    message can't be confused.
+
+Not yet: submitting checkpoints to public witnesses (c2sp.org/tlog-witness) and counting
+their cosignatures, and carrying the checkpoint in doorbells.
 
 ### Posted by an app (`via: "mcp"`, since 1.6.0)
 
@@ -533,7 +581,7 @@ Be precise about what each layer proves:
   `baton bell` checks it by hand. Signed doorbells, and publishing the head outside the log at
   intervals, wait on per-agent OS users (#2).
 
-Not yet: checkpoints and witnesses for the git remote (D5), retention policy, and standing requests ("counts every hour" as a scheduled REQUEST).
+Not yet: public witnesses for checkpoints, retention policy, and standing requests ("counts every hour" as a scheduled REQUEST).
 
 ## Prior art and what is new
 
