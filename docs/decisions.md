@@ -60,3 +60,14 @@ future Python 3.x, while Baton supports 3.10 and later. So the plan doesn't wait
 
 Proposing Ed25519 for the stdlib upstream remains worthwhile as a separate effort. It would
 have to happen on discuss.python.org, which is the owner's call.
+
+## Notes from review
+
+- **D10, forged NOGOs hold** (Mira, #65). Anyone with write access can stall a joint
+  approval by posting an unsigned NOGO under an approver's name. It's a stall, not a veto,
+  and the approver ends it with one signed verdict. Failing closed was chosen deliberately.
+  The same rule covers a forged ESCALATE (#66).
+- **D12, apps may post OBSERVED** (Mira, #67). This is looser than the CLI-only rule for
+  verdicts, on purpose. An observation is evidence of what was served, not a vote. It must
+  still be signed, by someone other than the DONE's author. A failure sticks until the same
+  observer reports the named artifact served.

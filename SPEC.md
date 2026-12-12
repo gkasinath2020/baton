@@ -407,7 +407,14 @@ history doesn't fill with "awaiting" that nobody will answer (Mercator, #67).
   - `open --as X` also tells X to observe external DONEs addressed to them.
 - **`baton unobserved`** lists external DONEs not yet served. `--as A` lists the ones A
   should observe; `--by A` lists the ones A posted.
-- Apps may post OBSERVED.
+- **Observation is opt-in by the DONE's author** (Assay, #67). It applies only to a DONE
+  posted with `--artifact` (which sets `external`). A DONE without one, or a raw entry
+  without `external`, never awaits observation. Name the artifact whenever the work is
+  external.
+- **Redo.** After a failed read-back, a new DONE on the same REQUEST drives the status
+  line, which notes the earlier failure. Once the new DONE is observed served, the old
+  one leaves `unobserved`.
+- Apps may post OBSERVED: an observation is evidence, not a vote.
 
 ### Conditions on a verdict (since 1.14.0)
 

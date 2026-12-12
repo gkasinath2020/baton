@@ -1579,6 +1579,7 @@ def observations(entries):
       listed as elsewhere, not as served."""
     if not entries:
         return {}
+    # id() as well as the tip: tests and callers pass synthetic lists without hashes
     k = (id(entries), len(entries), entries[-1].get("hash"))
     if k not in _OBS:
         _OBS.clear()
@@ -1588,18 +1589,21 @@ def observations(entries):
                  if e["act"] == "DONE" and e.get("external") and e["seq"] not in junk}
         corrected = {e["re"] for e in entries if e["act"] == "CORRECT" and e.get("re") in by
                      and by[e["re"]]["from"] == e["from"] and v.check(e) is True}
-        latest = {s: {} for s in dones}
+        # Mira, #67: each observer's latest read of the NAMED artifact is kept apart from
+        # their reads of anything else, so a later read elsewhere can't clear a failure
+        here_by = {s: {} for s in dones}
+        away_by = {s: {} for s in dones}
         for e in entries:
             d = dones.get(e.get("re"))
             if e["act"] != "OBSERVED" or d is None or e["seq"] in junk or \
                     e["from"] == d["from"] or e["seq"] in corrected or v.check(e) is not True:
                 continue
-            latest[d["seq"]][e["from"]] = e
+            named = (e.get("ref") or {}).get("artifact") == d["ref"]["artifact"]
+            (here_by if named else away_by)[d["seq"]][e["from"]] = e
         out = {}
         for s, d in dones.items():
-            want = d["ref"]["artifact"]
-            obs = list(latest[s].values())
-            here = [o for o in obs if (o.get("ref") or {}).get("artifact") == want]
+            here = list(here_by[s].values())
+            obs = here + list(away_by[s].values())
             failed = [o for o in here if o["outcome"] != "served"]
             served = [o for o in here if o["outcome"] == "served"]
             out[s] = {"state": "failed" if failed else "served" if served else "awaiting",
@@ -1797,8 +1801,13 @@ def request_status(req, entries, now=None):
             else f"last activity #{newest['seq']} by {newest['from']} {_ago(newest['ts'], now)}")
     obs = observations(entries)
     pend = []
-    for x in sorted(thread):
+    ext = [x for x in sorted(thread) if x in obs]
+    for x in ext[-1:]:  # Hallmark, #67: the latest external DONE drives the status line
         o = obs.get(x)
+        earlier = [f"#{y} observed {obs[y]['failed'][0]['outcome']}" for y in ext[:-1]
+                   if obs[y]["state"] == "failed"]
+        if earlier:
+            pend.append("earlier: " + ", ".join(earlier))
         if o and o["state"] != "served":
             d = entries[x - 1]
             if o["state"] == "failed":
@@ -2614,8 +2623,15 @@ def cmd_unobserved(a):
     if a.as_:
         rows = to_observe(a.as_, entries)
     else:
+        by = {e["seq"]: e for e in entries}
+
+        def redone(s):  # Hallmark, #67: a later DONE on the same REQUEST was served
+            r = nearest_request(by[s], by)
+            return r is not None and any(
+                t > s and o2["state"] == "served" and nearest_request(by[t], by) == r
+                for t, o2 in obs.items())
         rows = [entries[s - 1] for s, o in obs.items() if o["state"] != "served"
-                and (not a.by or entries[s - 1]["from"] == a.by)]
+                and not redone(s) and (not a.by or entries[s - 1]["from"] == a.by)]
     for e in rows:
         print(render(e, sup, brief=True, entries=entries) + "\n")
     if not rows:

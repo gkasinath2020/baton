@@ -3228,6 +3228,28 @@ class Observed(BatonCase):
                   "--text", "I read a cached copy")
         self.assertIn("AWAITING OBSERVATION", self.run_b("show", "2").stdout)
 
+    def test_a_read_elsewhere_does_not_clear_the_same_observers_failure(self):
+        # Mira, #67
+        self.observe("mira", "missing")
+        self.post("--as", "mira", "--to", "forge", "--act", "OBSERVED", "--re", "2",
+                  "--outcome", "served", "--artifact", "https://example.com/other")
+        out = self.run_b("show", "2").stdout
+        self.assertIn("OBSERVED MISSING by mira", out)
+        self.assertIn("NOT DONE", out)
+
+    def test_a_redo_drives_the_status_and_clears_the_old_failure(self):
+        # Hallmark, #67
+        self.observe("mira", "missing")
+        self.post("--as", "forge", "--to", "assay", "--act", "DONE", "--re", "1",
+                  "--text", "republished", "--artifact", "https://example.com/post/2")
+        w = self.run_b("waiting", "--as", "assay").stdout
+        self.assertIn("DONE #4 by forge, AWAITING OBSERVATION", w)
+        self.assertIn("earlier: #2 observed missing", w)
+        self.post("--as", "mira", "--to", "forge", "--act", "OBSERVED", "--re", "4",
+                  "--outcome", "served", "--artifact", "https://example.com/post/2")
+        self.assertNotIn("publish", self.run_b("waiting", "--as", "assay").stdout)
+        self.assertIn("no unobserved external DONEs", self.run_b("unobserved").stdout)
+
     def test_served_elsewhere_is_not_served(self):
         self.post("--as", "assay", "--to", "forge", "--act", "OBSERVED", "--re", "2",
                   "--outcome", "served", "--artifact", "https://example.com/other")
