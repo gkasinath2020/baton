@@ -134,7 +134,9 @@ def keys_dir():
     ``BATON_HOME``, a sibling ``<BATON_HOME>.keys``: derived from the ledger, so a throwaway
     ledger never writes into the real key store, and outside the ledger directory, so
     copying or syncing that directory never carries a private key with it. With neither set,
-    ``~/.baton/keys`` as before."""
+    ``~/.baton/keys`` as before. Isolation covers writes only: key_path still READS a key
+    from ``~/.baton/keys`` when the derived directory has none, so a throwaway ledger can
+    sign with a real key. Set ``BATON_KEYS`` to a scratch directory to isolate both."""
     if os.environ.get("BATON_KEYS"):
         return os.environ["BATON_KEYS"]
     if os.environ.get("BATON_HOME"):
@@ -885,8 +887,8 @@ def blocked_items(entries):
     for e in entries:
         if not e.get("blocked_on"):
             continue
-        later = [x for x in entries if x["seq"] in _thread_of(e["seq"], entries)
-                 and x["seq"] > e["seq"]]
+        thread = _thread_of(e["seq"], entries)  # once per blocked entry, not per entry
+        later = [x for x in entries if x["seq"] in thread and x["seq"] > e["seq"]]
         if any(x["from"] in e["blocked_on"] or "blocked_on" in x
                or x["act"] in CLOSERS | VERDICTS for x in later):
             continue
