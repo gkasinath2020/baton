@@ -112,9 +112,12 @@ TOUCHES = {
         "_file": "allowed_signers files derived from the ledger's membership, in a private "
                  "temp directory (#25)",
         "set_pin": "$BATON_WITNESS/<ledger id>/charter: the charter hash this reader trusts",
+        "reject_charter": "$BATON_WITNESS/<ledger id>/rejected-charters (append only)",
         "write_signers": "$BATON_HOME/allowed_signers, rewritten from the ledger's membership "
                          "after a charter, admit, remove or rotate (for older tools)",
         "cmd_rotate": "creates the key directory if needed, for the new key (#25)",
+        "cmd_remote": "removes $BATON_HOME/remote.json again if the remote can't be reached "
+                      "right after 'baton remote set'",
         "retire_key": "renames your old key to <key>.retired-<seq> after 'baton rotate'",
     },
     "runs": {
@@ -384,7 +387,9 @@ class Verifier:
     the charter's membership. Invalid admin entries change nothing and are listed in
     ``ignored``; on a chartered ledger an unsigned entry is BAD."""
 
-    def __init__(self, entries):
+    def __init__(self, entries, assume_pin=None):
+        self.assume_pin = assume_pin
+        self.rejected = []
         self.entries, self.charter, self.owner = entries, None, None
         self.pinned_now = False
         self.unconfirmed = None
@@ -408,6 +413,12 @@ class Verifier:
                     why = "not signed by the owner key it admits"
                 if not why:
                     why = self._anchor_problem(e)
+                if why and self.rejected:
+                    # #64: this reader rejected a charter; it and the admin entries that
+                    # build on it are not this team's membership, and don't fail verify
+                    if self.rejected[-1] is not e:
+                        self.rejected.append(e)
+                    continue
                 if why:
                     self.ignored[e["seq"]] = why
                     continue
@@ -429,9 +440,12 @@ class Verifier:
         allowed_signers still lets that one member make itself owner and remap others'
         keys. So a charter is in force for a reader only if that reader pinned its hash,
         received from the owner out of band. Unpinned, the ledger keeps the old rules."""
-        pin = get_pin()
+        pin = self.assume_pin or get_pin()
         if pin == e["hash"]:
             return None
+        if e["hash"] in rejected_charters():  # Hallmark, #64: "not ours"
+            self.rejected.append(e)
+            return "rejected by this reader ('baton pin --reject')"
         self.unconfirmed = e
         if pin:
             return f"charter {e['hash'][:16]} is not the one this reader pinned ({pin[:16]})"
@@ -529,6 +543,26 @@ def signature_report(entries):
         elif not ok:
             bad.append(e["seq"])
     return bad, unsigned, v
+
+
+def rejected_path():
+    return os.path.join(witness_dir(), ledger_id(), "rejected-charters")
+
+
+def rejected_charters():
+    try:
+        with open(rejected_path(), encoding="utf-8") as f:
+            return {x.strip() for x in f if x.strip()}
+    except FileNotFoundError:
+        return set()
+
+
+def reject_charter(h):
+    if not re.match(r"^[0-9a-f]{64}$", h or ""):
+        raise BatonError("give the charter entry's full 64-hex hash")
+    os.makedirs(os.path.dirname(rejected_path()), exist_ok=True)
+    with open(rejected_path(), "a", encoding="utf-8") as f:
+        f.write(h + "\n")
 
 
 def pin_path():
@@ -867,6 +901,21 @@ def admin_problems(e, entries):
 def membership_gate(e, entries):
     """On a chartered ledger, refuse a post its author can't sign as a member (#25)."""
     v = verifier(entries)
+    if v.charter is None and v.unconfirmed is not None and e["act"] not in ADMIN_ACTS:
+        # Hallmark, #62: a joiner posting before it pinned would land an entry that turns
+        # BAD for everyone once membership is in force, and a shared ledger can't drop it.
+        # Refuse exactly the posts that would be BAD under that charter if it were pinned.
+        u = v.unconfirmed
+        w = Verifier(entries, assume_pin=u["hash"])
+        ns = MCP_NAMESPACE if e.get("via") == "mcp" else NAMESPACE
+        if w.charter is not None and w.can_sign(e["from"], ns) and \
+                not dry_run_signature(e["from"], ns, w):
+            return
+        raise BatonError(f"this ledger has a charter (#{u['seq']}, owner {u['owner']}) that "
+                         "isn't pinned here. Get its hash from the owner and run 'baton pin "
+                         f"<hash>' (it should be {u['hash'][:16]}...), and ask to be "
+                         "admitted; or, if it isn't your team's, 'baton pin --reject "
+                         f"{u['hash']}'. Nothing was written")
     if v.charter is None:
         return
     ns = MCP_NAMESPACE if e.get("via") == "mcp" else NAMESPACE
@@ -1649,6 +1698,11 @@ def cmd_post(a):
     text = a.text
     if text == "-":
         text = sys.stdin.read().strip()
+    if os.path.exists(remote_path()):
+        # Mercator, #62: check --re, recipients and the guards against the shared ledger as
+        # it is now, not this mirror's older copy (the append re-checks after its fetch)
+        import baton_net
+        baton_net.sync()
     e = {
         "v": VERSION,
         "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1929,6 +1983,11 @@ def cmd_members(a):
 
 
 def cmd_pin(a):
+    if a.reject:
+        reject_charter(a.hash.strip().lower())
+        print(f"rejected charter {a.hash.strip()[:16]}: this reader ignores it (recorded in "
+              f"{rejected_path()})")
+        return
     set_pin(a.hash.strip().lower())
     v = verifier(load())
     err = pin_error(v)
@@ -2139,6 +2198,9 @@ def cmd_verify(a):
               f"enforced and signatures are checked against {signers_path()}. If it is "
               f"genuine, confirm its hash with the owner, then: baton pin "
               f"{v.unconfirmed['hash']}")
+    if v.rejected:
+        print("membership entries this reader REJECTED (pin --reject; not failures): "
+              + ", ".join(f"#{e['seq']}" for e in v.rejected))
     if v.ignored:
         print("membership entries IGNORED: " + "; ".join(f"#{k} {w}"
                                                        for k, w in v.ignored.items()))
@@ -2296,8 +2358,13 @@ def cmd_remote(a):
         if not a.url:
             raise BatonError("baton remote set <url>: a git URL (ssh, https or a path)")
         baton_net.set_remote(a.url)
+        try:
+            empty = baton_net.fetch()[0] is None
+        except BatonError:
+            os.remove(remote_path())  # Hallmark, #62: don't keep a remote we can't reach
+            raise
         print(f"remote set: {a.url}")
-        if baton_net.fetch()[0] is None:
+        if empty:
             print("the remote has no ledger yet: 'baton remote publish' puts this one there"
                   if load() else "the remote has no ledger yet: the first post creates it")
         else:
@@ -2412,6 +2479,8 @@ def main(argv=None):
     s.set_defaults(fn=cmd_members)
     s = sub.add_parser("pin", help="trust this charter hash (received out of band) (#25)")
     s.add_argument("hash")
+    s.add_argument("--reject", action="store_true",
+                   help="record that this charter is NOT your team's: ignore it (#64)")
     s.set_defaults(fn=cmd_pin)
 
     s = sub.add_parser("remote", help="share this ledger through a git remote (D3): "

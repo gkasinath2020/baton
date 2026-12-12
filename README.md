@@ -91,6 +91,24 @@ Posting with a remote fetches, signs on top of the current head and pushes. If a
 pushed first, it signs again and retries. Reads stay local and work offline. A mirror refuses
 a remote whose history was rewritten. See SPEC, *Across machines*.
 
+Notes for the remote:
+- Create the repository empty first (on GitHub: no README, no licence). `remote set` refuses
+  a URL it can't reach and doesn't save it.
+- `baton_net.py` (and, for checkpoints, `baton_crypto.py`) must sit beside `baton.py`. If you
+  pin a reviewed copy of `baton.py`, pin those too. They are not found under `python3 -I`.
+- If `sync` or `post` says BROKEN, the remote was rewritten or has junk on it. Your mirror is
+  intact. SPEC, *Across machines*, has the recovery steps.
+
+Joining a chartered ledger from a new machine:
+1. `./baton.py keygen --as you`, and send `.keys/you.pub` to the owner.
+2. The owner runs `./baton.py admit --as owner --name you --key <that .pub> --text ...` and
+   sends you the charter hash.
+3. `./baton.py remote set <url>`, then `./baton.py pin <hash>`, then `./baton.py sync`.
+4. Post.
+
+Before step 3, `verify` shows the owner's entries as BAD and says NOT PINNED. That is expected.
+
+
 Since 1.15.0, membership can live on the ledger itself (#25):
 
 Before you charter: upgrade every reader to 1.15, make sure every signer's key is in

@@ -25,6 +25,7 @@ it for agents that never synced is the job of checkpoints and witnesses (D5).
 import json
 import os
 import random
+import re
 import subprocess
 import time
 
@@ -54,12 +55,34 @@ TOUCHES = {
 def config():
     try:
         with open(baton.remote_path(), encoding="utf-8") as f:
-            return json.load(f)
+            cfg = json.load(f)
     except FileNotFoundError:
         return None
+    check_url(cfg.get("url", ""))  # re-checked on every use: remote.json is just a file
+    if cfg.get("ref") not in (REF,):
+        raise baton.BatonError(f"remote.json names ref {cfg.get('ref')!r}; only {REF}")
+    return cfg
+
+
+#: Transports git may use for a Baton remote (Assay, #62: a URL like
+#: "--upload-pack=<cmd>" or "ext::<cmd>" makes git run a command).
+ALLOWED_PROTOCOLS = "file:ssh:https"
+_SCP = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^-][^\s]*$")
+
+
+def check_url(url):
+    """Refuse anything but a local path, file://, ssh:// (or user@host:path) or https://."""
+    ok = (url.startswith(("https://", "ssh://", "file://")) or _SCP.match(url)
+          or (url.startswith(("/", "./", "../")) and "::" not in url))
+    if not ok or url.startswith("-") or any(c in url for c in "\n\r\0"):
+        raise baton.BatonError(
+            f"remote URL {url!r} is not allowed: give a path, file://, ssh://, "
+            "user@host:path or https:// URL")
+    return url
 
 
 def set_remote(url, ref=REF):
+    check_url(url)
     os.makedirs(baton.home(), exist_ok=True)
     tmp = baton.remote_path() + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -77,7 +100,7 @@ def _cache():
 
 
 def _git(args, stdin=None, bare=True, who="baton"):
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0",
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL=ALLOWED_PROTOCOLS,
                GIT_AUTHOR_NAME=who, GIT_AUTHOR_EMAIL=f"{who}@baton.invalid",
                GIT_COMMITTER_NAME=who, GIT_COMMITTER_EMAIL=f"{who}@baton.invalid")
     cmd = ["git"] + (["--git-dir", os.path.join(baton.home(), "remote.git")] if bare else [])
@@ -88,7 +111,8 @@ def fetch():
     """The remote ref's commit and the ledger in it: (commit or None, text, entries)."""
     cfg = config()
     _cache()
-    r = _git(["fetch", "--quiet", "--no-tags", cfg["url"], f"+{cfg['ref']}:{TRACK}"])
+    r = _git(["fetch", "--quiet", "--no-tags", "--end-of-options", cfg["url"],
+              f"+{cfg['ref']}:{TRACK}"])
     if r.returncode:
         err = r.stderr.decode(errors="replace")
         if "couldn't find remote ref" in err or "could not find remote ref" in err.lower():
@@ -99,7 +123,20 @@ def fetch():
     if shown.returncode:
         raise baton.BatonError(f"the remote ref {cfg['ref']} has no {FILE}: not a Baton ledger")
     text = shown.stdout
-    entries = [json.loads(x) for x in text.decode("utf-8").splitlines() if x.strip()]
+    entries = []
+    for i, x in enumerate(text.decode("utf-8", errors="replace").splitlines(), 1):
+        if not x.strip():
+            continue
+        try:
+            e = json.loads(x)
+            if not isinstance(e, dict):
+                raise ValueError("not an object")
+        except ValueError as exc:  # Assay, #62: junk on the ref must not crash every reader
+            raise baton.BatonError(
+                f"BROKEN: line {i} of the remote ledger is not a Baton entry ({exc}). Nothing "
+                "was changed here. To recover, a member pushes a commit on "
+                f"{cfg['ref']} whose {FILE} is their mirror's copy (SPEC, Across machines)")
+        entries.append(e)
     return commit, text, entries
 
 
@@ -187,7 +224,8 @@ def _push(text, parent, msg, who):
     tree = _git(["mktree"], stdin=f"100644 blob {blob}\t{FILE}\n".encode()).stdout.decode().strip()
     args = ["commit-tree", tree, "-m", msg] + (["-p", parent] if parent else [])
     commit = _git(args, who=who).stdout.decode().strip()
-    r = _git(["push", "--quiet", "--porcelain", cfg["url"], f"{commit}:{cfg['ref']}"])
+    r = _git(["push", "--quiet", "--porcelain", "--end-of-options", cfg["url"],
+              f"{commit}:{cfg['ref']}"])
     if r.returncode == 0:
         return True
     out = (r.stdout + r.stderr).decode(errors="replace")

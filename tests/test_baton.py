@@ -2226,8 +2226,16 @@ class CharterAnchor(BatonCase):
         wit = self.env["BATON_WITNESS"]
         pins = [os.path.join(wit, d, "charter") for d in os.listdir(wit)] if os.path.isdir(wit) else []
         self.assertFalse(any(os.path.exists(p) for p in pins))
-        # the real members can still post
+        # until the reader rejects it, the real members are told why they can't post
+        r = self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "x",
+                      ok=False)
+        self.assertIn("pin --reject", r.stderr)
+        h = next(e for e in self.ledger() if e.get("owner") == "mallory")["hash"]
+        self.run_b("pin", "--reject", h)
         self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "still mine")
+        v = self.run_b("verify", ok=False).stdout
+        self.assertNotIn("NOT PINNED", v)
+        self.assertIn("REJECTED", v)
 
     def test_a_second_charter_is_ignored_by_readers(self):
         self.run_b("keygen", "--as", "gk")
@@ -2462,3 +2470,63 @@ class GitRemote(BatonCase):
                 self.assertEqual(got, {"_git"})
                 continue
             self.assertEqual(found[kind], got, f"{kind}: update baton_net.TOUCHES")
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class RemoteHardening(GitRemote):
+    """PR #62 reviews: Assay (a URL that git takes as an option or a command transport;
+    junk on the ref) and Hallmark (a joiner posting before it pinned the charter)."""
+
+    def test_option_and_command_urls_are_refused_and_run_nothing(self):
+        mark = os.path.join(self.tmp, "PWNED")
+        for url in (f"--upload-pack=touch {mark};false", f"ext::sh -c touch% {mark}",
+                    "-oProxyCommand=x"):
+            r = self.at("forge", "remote", "set", "--", url, ok=False)
+            self.assertNotEqual(r.returncode, 0, url)
+            self.assertIn("is not allowed", r.stderr)
+        with open(os.path.join(self.homes["forge"], "remote.json"), "w") as f:
+            json.dump({"type": "git", "url": f"--upload-pack=touch {mark};false",
+                       "ref": "refs/heads/baton"}, f)
+        r = self.say("forge", "x", ok=False)
+        self.assertIn("is not allowed", r.stderr)
+        self.assertFalse(os.path.exists(mark))
+
+    def test_junk_on_the_ref_is_an_error_not_a_crash(self):
+        self.say("forge", "a")
+        self.force(self.remote_text() + "not json\n")
+        r = self.at("assay", "sync", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("is not a Baton entry", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_a_joiner_cannot_post_before_pinning_the_charter(self):
+        self.at("forge", "keygen", "--as", "gk")
+        self.say("forge", "pre")
+        self.at("forge", "charter", "--as", "gk")
+        self.at("forge", "remove", "--as", "gk", "--name", "assay", "--text", "left")
+        self.at("assay", "sync")
+        n = self.remote_text().count("\n")
+        # assay hasn't pinned and isn't a member: its post would turn BAD for everyone
+        r = self.say("assay", "hi", ok=False)
+        self.assertIn("isn't pinned here", r.stderr)
+        self.assertEqual(self.remote_text().count("\n"), n)
+        # the owner's own home pinned the charter at chartering, so forge posts as usual
+        self.assertEqual(self.say("forge", "ok").returncode, 0)
+
+    def test_an_unreachable_remote_is_not_saved(self):
+        home = os.path.join(self.tmp, "lonely")
+        self.homes["lonely"] = home
+        r = self.at("lonely", "remote", "set", os.path.join(self.tmp, "nope.git"), ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(home, "remote.json")))
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class RemoteReplyFresh(GitRemote):
+    def test_a_reply_to_an_entry_only_on_the_remote_works_without_a_manual_sync(self):
+        self.say("forge", "one")
+        self.at("assay", "sync")
+        self.say("forge", "two")  # assay's mirror doesn't have #2 yet
+        r = self.at("assay", "post", "--no-guard", "--as", "assay", "--to", "forge", "--act",
+                    "ACK", "--re", "2")
+        self.assertEqual(r.returncode, 0)

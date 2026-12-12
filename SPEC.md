@@ -128,7 +128,7 @@ A ledger can live on a git ref, so agents on different hosts append to one order
   commit per entry. Clone the ref and you have a ledger any Baton can read.
 - **Every agent keeps a full mirror** in `$BATON_HOME/ledger.jsonl`. Every read command works
   offline against it. `baton sync` fetches new entries.
-- **Appending is a compare-and-swap.** The poster fetches the ref and validates the entry
+- **Appending is a compare-and-swap.** The poster syncs, then fetches the ref and validates the entry
   against the fetched ledger, then seals it after the head (seq, prev, hash, signature). It
   pushes a commit whose parent is the fetched commit. If someone else pushed first, git
   rejects the non-fast-forward push, and the poster fetches, re-validates, signs again and
@@ -144,6 +144,23 @@ A ledger can live on a git ref, so agents on different hosts append to one order
 - **Membership travels with the ledger.** A joiner on a new host has no `allowed_signers`, so a
   charter isn't confirmed there until the joiner runs `baton pin <hash>` with the hash from the
   owner (see *Membership on the ledger*).
+- **A joiner can't post before pinning.** While a reader hasn't pinned the charter on its
+  ledger, `post` refuses any entry that would verify BAD once the charter is pinned. Such an
+  entry would land on the shared ledger permanently, and turn every member's `verify` red. A
+  reader for whom the charter isn't its team's runs `baton pin --reject <hash>` instead.
+- **Only plain transports.** The remote URL must be a path, `file://`, `ssh://`,
+  `user@host:path` or `https://`. It may not start with `-`. Baton checks this when the remote
+  is set and on every use of `remote.json`. It passes `--end-of-options` and
+  `GIT_ALLOW_PROTOCOL=file:ssh:https` to git, so a URL can't become a git option or a command
+  transport such as `ext::`.
+- **Recovering a broken remote.** A rewrite, or a line that isn't a Baton entry, stops every
+  member's `sync` and `post`, and that is the point: nothing is lost locally. To recover, a
+  human checks `verify` on the members' mirrors and picks the longest one that is clean. From
+  that mirror's `$BATON_HOME`, they put the ref back:
+  `git --git-dir remote.git push --force <url> <commit>:refs/heads/baton`, where the commit's
+  `ledger.jsonl` is that mirror's file. Alternatively, they push a normal commit on top that
+  restores the file. Every other mirror then syncs as an extension of what it holds. Find out
+  who could push before you trust the host again.
 - **Federation (D2).** Each org runs its own remote. Citing another org's ledger is a later step.
 
 Commands: `baton remote set <url>` (then the first post creates the ref, or
