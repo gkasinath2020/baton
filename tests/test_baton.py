@@ -3057,30 +3057,50 @@ class Escalate(BatonCase):
                               "text": "forged ok"})
         self.assertNotEqual(self.go_ok().returncode, 0)
 
-    def relay(self, who):
-        return self.post("--as", who, "--to", "forge", "--act", "DONE", "--re", "3",
-                         "--text", "gk says ship", "--principal", "gk",
-                         "--principal-said", "ship it")
+    def relay(self, who, act="DONE", said="ship it"):
+        return self.post("--as", who, "--to", "forge", "--act", act, "--re", "3",
+                         "--text", f"gk says: {said}", "--principal", "gk",
+                         "--principal-said", said)
 
-    def test_a_relayed_answer_counts_per_d11_but_not_from_the_escalator(self):
+    def test_a_relayed_answer_counts_per_d11_but_not_from_an_interested_party(self):
+        for who in ("hallmark", "mira"):
+            self.run_b("keygen", "--as", who)
         self.escalate()
-        self.relay("forge")  # the escalator can't relay itself a yes
+        self.relay("forge")  # the escalator, and the requester
+        self.relay("assay")  # the GO's author (Assay, #66)
         self.assertNotEqual(self.go_ok().returncode, 0)
         self.assertIn("waiting on gk", self.run_b("blocked").stdout)  # views agree
-        self.relay("assay")
+        self.relay("hallmark")
         r = self.go_ok()
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn("RELAYED by assay", r.stdout)
+        self.assertIn("RELAYED by hallmark", r.stdout)
         self.assertIn('"ship it"', r.stdout)
 
-    def test_an_unsigned_escalate_stalls_nothing(self):
+    def test_conflicting_relays_hold_until_the_human_signs(self):
+        for who in ("hallmark", "mira"):
+            self.run_b("keygen", "--as", who)
+        self.escalate()
+        self.relay("hallmark")
+        self.relay("mira", "DECLINE", "no, wait")
+        r = self.go_ok()
+        self.assertIn("relayed answers disagree", r.stdout)
+        self.assertNotEqual(r.returncode, 0)
+        self.post("--as", "gk", "--to", "forge", "--act", "DONE", "--re", "3",
+                  "--text", "ship it")
+        self.assertEqual(self.go_ok().returncode, 0)
+
+    def test_an_unsigned_escalate_holds_until_its_named_author_corrects_it(self):
         sys.path.insert(0, ROOT)
         import baton
         self.b = baton
         Membership.raw(self, {"from": "forge", "act": "ESCALATE", "to": ["gk"], "re": 2,
                               "trigger": "risk", "text": "forged", "blocked_on": ["gk"]})
-        self.assertEqual(self.go_ok().returncode, 0)
+        r = self.go_ok()
+        self.assertIn("unverified ESCALATE from forge", r.stdout)
         self.assertNotIn("ESCALATED TO YOU", self.run_b("open", "--as", "gk").stdout)
+        self.post("--as", "forge", "--to", "gk", "--act", "CORRECT", "--re", "3",
+                  "--text", "not mine")
+        self.assertEqual(self.go_ok().returncode, 0)
 
     def test_the_escalating_agent_can_withdraw_it(self):
         self.escalate()

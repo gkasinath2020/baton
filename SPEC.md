@@ -345,8 +345,15 @@ named human.
   another member may relay their answer. A relay uses `--principal <person>
   --principal-said "<their words>"` and must come from someone other than the agent that
   escalated. `check-go` then prints a WARNING that the answer was RELAYED, by whom, and the
-  quoted words. Answers and withdrawals count only from signed CLI entries, and an unsigned
-  ESCALATE stalls nothing.
+  quoted words. Answers and withdrawals count only from signed CLI entries.
+- **Who may relay.** A relay doesn't count from anyone with a stake in the outcome (Assay,
+  #66): the escalator, the author of any GO in the thread, or the REQUEST's author. If
+  relays disagree (one says yes, another no), the escalation stays held until the human
+  answers signed, or a relayer CORRECTs theirs.
+- **One rule for forgeries** (here and in joint approval). A forged entry never grants
+  anything. Where it claims to come from a party that decides (an approver's NOGO, or an
+  ESCALATE under a member's name), it holds the decision. The hold ends when that party
+  signs a verdict or CORRECTs the forgery. Junk from non-members holds nothing.
 - **An escalation doesn't override a veto.** In a joint approval, the human's answer
   decides the escalation, but it doesn't lift another approver's standing NOGO (D10). Only
   the NOGO's author can lift it.

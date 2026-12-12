@@ -1528,34 +1528,68 @@ def by_severity(reqs, entries):
     return sorted(reqs, key=lambda e: rank.get(severity_of(e, entries), len(SEVERITIES)))
 
 
-def escalation_answer(esc, entries):
-    """#26: the named human's latest DONE, DECLINE, GO or NOGO in the escalation's thread,
-    or None while it is open. A CORRECT by the escalating agent withdraws it (returns the
-    CORRECT)."""
-    thread = _thread_of(esc["seq"], entries)
-    human = esc["to"][0]
-    ans = None
-    v = verifier(entries)
-    for e in entries:
-        # like a joint approval's votes (Assay, #65): only signed CLI entries answer or withdraw
-        if e["seq"] in thread and e["seq"] != esc["seq"] and not e.get("via") and \
-                v.check(e) is True:
-            if e["act"] in CLOSERS | VERDICTS and e["seq"] not in junk_seqs(entries) and (
-                    e["from"] == human or relays_answer(e, esc)):
-                ans = e
-            elif e["act"] == "CORRECT" and e.get("re") == esc["seq"] and \
-                    e["from"] == esc["from"]:
-                return e
-    return ans
+def _thread_root(seq, by):
+    root, seen = seq, set()
+    while by.get(root, {}).get("re") in by and root not in seen:
+        seen.add(root)
+        root = by[root]["re"]
+    return root
 
 
-def relays_answer(e, esc):
-    """D11: a member relays the human's answer: the entry carries --principal <human> and
-    the human's words, and comes from someone other than the agent that escalated (Hallmark,
-    #66: an escalator relaying a convenient 'yes' to itself is the risk)."""
+def interested_parties(esc, entries):
+    """Who may not relay the human's answer (Assay, #66): the escalator, the author of every
+    GO in the thread, and the REQUEST's author at its root."""
+    by = {e["seq"]: e for e in entries}
+    root = _thread_root(esc["seq"], by)
+    out = {esc["from"]} | {by[x]["from"] for x in _thread_of(root, entries)
+                           if by[x]["act"] == "GO"}
+    if by[root]["act"] == "REQUEST":
+        out.add(by[root]["from"])
+    return out
+
+
+def relays_answer(e, esc, interested):
+    """D11: a member relays the human's answer: --principal <human> with their words, from
+    someone with no stake in the outcome."""
     pr = e.get("principal") or {}
     return pr.get("name") == esc["to"][0] and bool(pr.get("said")) and \
-        e["from"] not in (esc["from"], esc["to"][0])
+        e["from"] != esc["to"][0] and e["from"] not in interested
+
+
+def escalation_state(esc, entries):
+    """(answer, conflicting relays). The answer is the human's latest signed answer; else the
+    escalator's withdrawing CORRECT; else the relays, if they agree. Relays that disagree
+    (one says yes, another no) answer nothing: held until the human signs, or a relayer
+    CORRECTs theirs. Only signed CLI entries count."""
+    thread = _thread_of(esc["seq"], entries)
+    human, v, junk = esc["to"][0], verifier(entries), junk_seqs(entries)
+    interested = interested_parties(esc, entries)
+    own, relays, corrected = None, {}, set()
+    for e in entries:
+        if e["seq"] not in thread or e["seq"] == esc["seq"] or e.get("via") or \
+                e["seq"] in junk or v.check(e) is not True:
+            continue
+        if e["act"] == "CORRECT":
+            if e.get("re") == esc["seq"] and e["from"] == esc["from"]:
+                return e, []
+            corrected.add((e.get("re"), e["from"]))
+        elif e["act"] in CLOSERS | VERDICTS:
+            if e["from"] == human:
+                own = e
+            elif relays_answer(e, esc, interested):
+                relays[e["from"]] = e
+    if own:
+        return own, []
+    live = [r for r in relays.values() if (r["seq"], r["from"]) not in corrected]
+    if not live:
+        return None, []
+    if len({r["act"] in ("DONE", "GO") for r in live}) > 1:
+        return None, sorted(live, key=lambda r: r["seq"])
+    return max(live, key=lambda r: r["seq"]), []
+
+
+def escalation_answer(esc, entries):
+    return escalation_state(esc, entries)[0]
 
 
 def real_escalation(e, entries):
@@ -1577,13 +1611,26 @@ def escalation_problem(seq, entries):
     while by.get(root, {}).get("re") in by and root not in seen:
         seen.add(root)
         root = by[root]["re"]
-    junk = junk_seqs(entries)
+    junk, v = junk_seqs(entries), verifier(entries)
     for x in sorted(_thread_of(root, entries)):
         esc = by[x]
-        if not real_escalation(esc, entries):  # a forger or non-member can't stall a real GO
+        if esc["act"] != "ESCALATE" or x in junk:  # a non-member's junk holds nothing
             continue
-        ans = escalation_answer(esc, entries)
+        ans, conflict = escalation_state(esc, entries)
         who, why = esc["to"][0], esc.get("trigger")
+        if v.check(esc) is not True:
+            # one rule with joint approval (Assay, #66): a forgery never grants, but one in
+            # a deciding party's name holds until that party signs or CORRECTs
+            if ans is None or ans["act"] != "CORRECT":
+                return (f"held: #{x} is an unverified ESCALATE from {esc['from']}: "
+                        f"{esc['from']} must CORRECT it (signed, from the CLI) if it isn't "
+                        "theirs, or post it again signed")
+            continue
+        if conflict:
+            return (f"#{x} escalated this to {who} ({why}); relayed answers disagree ("
+                    + ", ".join(f"#{r['seq']} {r['act']} relayed by {r['from']}"
+                                for r in conflict)
+                    + f"): held until {who} answers signed, or a relayer CORRECTs theirs")
         if ans is None:
             return (f"#{x} escalated this to {who} ({why}) and {who} hasn't answered: a "
                     "human decides here")
