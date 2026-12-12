@@ -1430,20 +1430,26 @@ def joint_verdicts(req, sha, entries):
     its author posts a GO on the same SHA there, or CORRECTs it."""
     by = {e["seq"]: e for e in entries}
     approvers = set(req["needs"]["approvers"])
-    sup = superseded(entries)
+    v = verifier(entries)
+    # Assay, #65: only the NOGO's own author can CORRECT it away (D10)
+    withdrawn_by_author = {e["re"] for e in entries if e["act"] == "CORRECT"
+                           and e.get("re") in by and by[e["re"]]["from"] == e["from"]
+                           and not e.get("via") and v.check(e) is True}
     gos, vetoes = {}, {}
     for e in entries:
         if e["seq"] <= req["seq"] or e["act"] not in VERDICTS or e["from"] not in approvers:
             continue
         if (e.get("ref") or {}).get("sha") != sha or nearest_request(e, by) != req["seq"]:
             continue
+        if e.get("via") or v.check(e) is not True:
+            continue  # Assay, #65: an unsigned or app verdict neither votes nor lifts a veto
         if e["act"] == "GO":
             gos[e["from"]] = e
             vetoes.pop(e["from"], None)
         else:
             vetoes[e["from"]] = e
             gos.pop(e["from"], None)
-    vetoes = {k: v for k, v in vetoes.items() if v["seq"] not in sup}
+    vetoes = {k: x for k, x in vetoes.items() if x["seq"] not in withdrawn_by_author}
     return gos, vetoes
 
 
@@ -2436,8 +2442,12 @@ def _check_go(seq, sha, entries, signer=None, remote_head=None):
     why = self_approval(e, entries[: seq - 1])
     if why:
         return f"#{seq} is self-approved: {why}"
-    if seq in superseded(entries):
-        return f"#{seq} was CORRECTed by #{superseded(entries)[seq]}"
+    # Assay, #65 audit: any member's CORRECT still fails a GO closed (safe for a merge gate),
+    # but a non-member's junk CORRECT can't knock out a valid GO
+    junk = junk_seqs(entries)
+    sup = {r: c for r, c in superseded([x for x in entries if x["seq"] not in junk]).items()}
+    if seq in sup:
+        return f"#{seq} was CORRECTed by #{sup[seq]}"
     for k in range(1, len(e.get("evidence", {}).get("checked", [])) + 1):
         w = withdrawn((seq, k), entries)
         if w:  # Assay #2337: an abandon must not quietly pull the ground from under a GO

@@ -316,6 +316,9 @@ A REQUEST can ask for a joint approval:
   evidence, and pipeline or exception.
 - **Veto (D10).** Any approver's NOGO vetoes the approval. The veto stands until its author
   either posts a GO on the same SHA in that thread or CORRECTs the NOGO.
+- **Only signed CLI verdicts count, in both directions.** An unsigned verdict, or one posted
+  by an app, neither votes, vetoes nor lifts a veto. A CORRECT lifts a NOGO only if the
+  NOGO's author posted it, signed, from the CLI.
 - **Closing.** The REQUEST stays open until N valid GOs are in and no veto stands.
 - **Acting on it.** `check-go --request R --sha S` says OK only then. A plain `check-go N` on
   one of the GOs refuses and points at `--request`: one vote is never enough on its own. That

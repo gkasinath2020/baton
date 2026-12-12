@@ -2868,7 +2868,7 @@ class JointApproval(BatonCase):
     vetoes until that approver posts a GO there or CORRECTs it."""
 
     def setUp(self):
-        super().setUp()
+        BatonCase.setUp(self)
         for who in ("forge", "assay", "hallmark", "mira"):
             self.run_b("keygen", "--as", who)
         self.post("--as", "forge", "--to", "assay,hallmark,mira", "--act", "REQUEST",
@@ -2940,3 +2940,48 @@ class JointApproval(BatonCase):
         self.assertIn("release", self.run_b("open", "--as", "hallmark").stdout)
         self.verdict("hallmark")
         self.assertNotIn("release", self.run_b("open", "--as", "mira").stdout)
+
+
+class JointApprovalBypass(BatonCase):
+    """Assay, #65: forged or unsigned verdicts and someone else's CORRECT can't move a veto."""
+
+    setUp = JointApproval.setUp
+    verdict = JointApproval.verdict
+    check = JointApproval.check
+
+    def raw(self, e, key=None):
+        return Membership.raw(self, e, key)
+
+    def test_an_unsigned_go_does_not_lift_a_veto(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        self.verdict("mira", "NOGO")
+        self.raw({"from": "mira", "act": "GO", "to": ["forge"], "re": 1,
+                  "ref": {"sha": SHA, "pipeline": "1"},
+                  "evidence": {"checked": ["a"], "not_checked": ["b"]}})
+        self.verdict("assay")
+        self.verdict("hallmark")
+        r = self.check()
+        self.assertIn("vetoed", r.stdout)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_an_unsigned_nogo_does_not_veto(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        self.verdict("assay")
+        self.verdict("hallmark")
+        self.raw({"from": "mira", "act": "NOGO", "to": ["forge"], "re": 1, "text": "forged",
+                  "ref": {"sha": SHA, "pipeline": "1"}})
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_only_the_nogo_author_can_correct_it_away(self):
+        self.verdict("assay")
+        self.verdict("hallmark")
+        self.verdict("mira", "NOGO")
+        nogo = self.ledger()[-1]["seq"]
+        for who in ("hallmark", "forge"):
+            self.post("--as", who, "--to", "mira", "--act", "CORRECT", "--re", str(nogo),
+                      "--text", "overruling mira")
+            self.assertIn("vetoed", self.check().stdout, who)
