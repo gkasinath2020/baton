@@ -334,12 +334,22 @@ A REQUEST can ask for a joint approval:
 `--act ESCALATE --re N --to <person> --trigger <why> --text "..."` routes a decision to one
 named human.
 
+- **Who is human is the team's convention.** Baton can't tell a human's name from an
+  agent's (Mercator, #66). Escalate to the name your team gave the person.
 - **Fields.** `--trigger` says why a human must decide. The usual values are
   `disagreement`, `nogo`, `missing-check`, `risk`, `policy`, `authority` and `other`; any
   other kebab-case word is allowed. An app may escalate too.
 - **It stays open** until that person posts DONE, DECLINE, GO or NOGO in its thread. The
-  person's latest answer counts. Nobody else's answer closes it. The escalating agent can
-  withdraw it with a CORRECT.
+  person's latest answer counts. The escalating agent can withdraw it with a CORRECT.
+- **A relayed answer counts (D11).** The human may answer in their own signed entry, or
+  another member may relay their answer. A relay uses `--principal <person>
+  --principal-said "<their words>"` and must come from someone other than the agent that
+  escalated. `check-go` then prints a WARNING that the answer was RELAYED, by whom, and the
+  quoted words. Answers and withdrawals count only from signed CLI entries, and an unsigned
+  ESCALATE stalls nothing.
+- **An escalation doesn't override a veto.** In a joint approval, the human's answer
+  decides the escalation, but it doesn't lift another approver's standing NOGO (D10). Only
+  the NOGO's author can lift it.
 - **Where it shows.**
   - `open --as <person>` lists it as ESCALATED TO YOU.
   - `waiting --as <agent>` lists it.

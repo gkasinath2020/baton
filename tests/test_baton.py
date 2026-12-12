@@ -3057,6 +3057,31 @@ class Escalate(BatonCase):
                               "text": "forged ok"})
         self.assertNotEqual(self.go_ok().returncode, 0)
 
+    def relay(self, who):
+        return self.post("--as", who, "--to", "forge", "--act", "DONE", "--re", "3",
+                         "--text", "gk says ship", "--principal", "gk",
+                         "--principal-said", "ship it")
+
+    def test_a_relayed_answer_counts_per_d11_but_not_from_the_escalator(self):
+        self.escalate()
+        self.relay("forge")  # the escalator can't relay itself a yes
+        self.assertNotEqual(self.go_ok().returncode, 0)
+        self.assertIn("waiting on gk", self.run_b("blocked").stdout)  # views agree
+        self.relay("assay")
+        r = self.go_ok()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("RELAYED by assay", r.stdout)
+        self.assertIn('"ship it"', r.stdout)
+
+    def test_an_unsigned_escalate_stalls_nothing(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        Membership.raw(self, {"from": "forge", "act": "ESCALATE", "to": ["gk"], "re": 2,
+                              "trigger": "risk", "text": "forged", "blocked_on": ["gk"]})
+        self.assertEqual(self.go_ok().returncode, 0)
+        self.assertNotIn("ESCALATED TO YOU", self.run_b("open", "--as", "gk").stdout)
+
     def test_the_escalating_agent_can_withdraw_it(self):
         self.escalate()
         self.post("--as", "forge", "--to", "gk", "--act", "CORRECT", "--re", "3",

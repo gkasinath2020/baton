@@ -1540,8 +1540,8 @@ def escalation_answer(esc, entries):
         # like a joint approval's votes (Assay, #65): only signed CLI entries answer or withdraw
         if e["seq"] in thread and e["seq"] != esc["seq"] and not e.get("via") and \
                 v.check(e) is True:
-            if e["from"] == human and e["act"] in CLOSERS | VERDICTS and \
-                    e["seq"] not in junk_seqs(entries):
+            if e["act"] in CLOSERS | VERDICTS and e["seq"] not in junk_seqs(entries) and (
+                    e["from"] == human or relays_answer(e, esc)):
                 ans = e
             elif e["act"] == "CORRECT" and e.get("re") == esc["seq"] and \
                     e["from"] == esc["from"]:
@@ -1549,9 +1549,23 @@ def escalation_answer(esc, entries):
     return ans
 
 
+def relays_answer(e, esc):
+    """D11: a member relays the human's answer: the entry carries --principal <human> and
+    the human's words, and comes from someone other than the agent that escalated (Hallmark,
+    #66: an escalator relaying a convenient 'yes' to itself is the risk)."""
+    pr = e.get("principal") or {}
+    return pr.get("name") == esc["to"][0] and bool(pr.get("said")) and \
+        e["from"] not in (esc["from"], esc["to"][0])
+
+
+def real_escalation(e, entries):
+    """An ESCALATE that counts: signed (CLI or app key), from a member (Assay, #66)."""
+    return e["act"] == "ESCALATE" and e["seq"] not in junk_seqs(entries) and \
+        verifier(entries).check(e) is True
+
+
 def open_escalations(entries, to=None, by=None):
-    junk = junk_seqs(entries)
-    return [e for e in entries if e["act"] == "ESCALATE" and e["seq"] not in junk
+    return [e for e in entries if real_escalation(e, entries)
             and (to is None or e["to"][0] == to) and (by is None or e["from"] == by)
             and escalation_answer(e, entries) is None]
 
@@ -1566,7 +1580,7 @@ def escalation_problem(seq, entries):
     junk = junk_seqs(entries)
     for x in sorted(_thread_of(root, entries)):
         esc = by[x]
-        if esc["act"] != "ESCALATE" or x in junk:  # a non-member can't stall a real GO
+        if not real_escalation(esc, entries):  # a forger or non-member can't stall a real GO
             continue
         ans = escalation_answer(esc, entries)
         who, why = esc["to"][0], esc.get("trigger")
@@ -1575,6 +1589,25 @@ def escalation_problem(seq, entries):
                     "human decides here")
         if ans["act"] in ("DECLINE", "NOGO"):
             return f"#{x} escalated this to {who} ({why}), who said {ans['act']} in #{ans['seq']}"
+    return None
+
+
+def relayed_escalation_answers(seq, entries):
+    """Warnings for check-go: escalations in GO #seq's thread answered by a relay (D11)."""
+    by = {e["seq"]: e for e in entries}
+    root, seen = seq, set()
+    while by.get(root, {}).get("re") in by and root not in seen:
+        seen.add(root)
+        root = by[root]["re"]
+    out = []
+    for x in sorted(_thread_of(root, entries)):
+        if real_escalation(by[x], entries):
+            ans = escalation_answer(by[x], entries)
+            if ans and ans["from"] != by[x]["to"][0] and ans["act"] != "CORRECT":
+                out.append(f"escalation #{x}: {by[x]['to'][0]}'s answer {ans['act']} #"
+                           f"{ans['seq']} was RELAYED by {ans['from']}, not signed by "
+                           f"{by[x]['to'][0]}: \"{ans['principal']['said']}\"")
+    return out
     return None
 
 
@@ -1626,6 +1659,10 @@ def blocked_items(entries):
     out, junk = [], junk_seqs(entries)
     for e in entries:
         if not e.get("blocked_on") or e["seq"] in junk:
+            continue
+        if e["act"] == "ESCALATE":  # Hallmark, #66: agree with check-go and waiting
+            if real_escalation(e, entries) and escalation_answer(e, entries) is None:
+                out.append((e, e["blocked_on"]))
             continue
         thread = _thread_of(e["seq"], entries)  # once per blocked entry, not per entry
         later = [x for x in entries if x["seq"] in thread and x["seq"] > e["seq"]]
@@ -2321,14 +2358,15 @@ def cmd_read(a):
 def cmd_open(a):
     entries = load()
     sup = superseded(entries)
-    for e in open_escalations(entries, to=a.as_):
-        if e["seq"] >= a.since:
-            print(render(e, sup, entries=entries) + f"\n  [ESCALATED TO YOU: {e['trigger']}; "
-                  "answer with DONE, DECLINE, GO or NOGO --re this]\n")
+    escs = [e for e in open_escalations(entries, to=a.as_) if e["seq"] >= a.since]
+    for e in escs:
+        print(render(e, sup, entries=entries) + f"\n  [ESCALATED TO YOU: {e['trigger']}; "
+              "answer with DONE, DECLINE, GO or NOGO --re this. Your answer decides this "
+              "escalation; it doesn't lift another approver's standing NOGO (D10)]\n")
     reqs = [e for e in open_requests(a.as_, entries) if e["seq"] >= a.since]
     for e in reqs:
         print(render(e, sup, entries=entries) + "\n  " + request_status(e, entries) + "\n")
-    if not reqs:
+    if not reqs and not escs:  # Hallmark, #66
         print(f"(no open requests for {a.as_})")
 
 
@@ -2732,7 +2770,7 @@ def cmd_check_joint(a, entries):
     print(f"OK: REQUEST #{a.request} has {len(good)} valid GOs on {a.sha} from distinct "
           f"approvers: " + ", ".join(f"#{g['seq']} {g['from']}" for g in good))
     for g in good:
-        for w in relayed_authority(g, entries):
+        for w in relayed_authority(g, entries) + relayed_escalation_answers(g["seq"], entries):
             print(f"WARNING: {w}")
         for c in g.get("conditions", []):
             print(f"CONDITION from {g['from']}: {c}")
@@ -2764,7 +2802,7 @@ def cmd_check_go(a):
         print(f"NOTE: this GO rests on a CI exception ({go['ref']['exception']}), not a "
               f"pipeline; {_rate(r['exception'], r['total'])} of GOs on this ledger do, last "
               f"{r['recent']}: {_rate(r['recent_exception'], r['recent'])}")
-    for w in relayed_authority(go, entries):
+    for w in relayed_authority(go, entries) + relayed_escalation_answers(go["seq"], entries):
         print(f"WARNING: {w}")
     for c in go.get("conditions", []):  # #52: read at the moment of acting, not later
         print(f"CONDITION from {go['from']}: {c}")
