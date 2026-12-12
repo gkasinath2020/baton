@@ -146,8 +146,13 @@ A ledger can live on a git ref, so agents on different hosts append to one order
   owner (see *Membership on the ledger*).
 - **A joiner can't post before pinning.** While a reader hasn't pinned the charter on its
   ledger, `post` refuses any entry that would verify BAD once the charter is pinned. Such an
-  entry would land on the shared ledger permanently, and turn every member's `verify` red. A
-  reader for whom the charter isn't its team's runs `baton pin --reject <hash>` instead.
+  entry would land on the shared ledger permanently. `baton pin --reject <hash>` means "this
+  charter isn't my team's". On a remote, it also stops this reader posting there.
+- **Non-members' entries are junk, not failures.** On a pinned charter, an entry under a name
+  that wasn't a member when it was appended is listed by `verify` and fails only
+  `--strict`. Anyone with write access to a dumb store could add one (D16), and it can never
+  be removed from the mirrors. `check-go` still refuses it. A bad signature under a
+  *member's* name stays BAD and fails `verify`: that is the forgery signal.
 - **Only plain transports.** The remote URL must be a path, `file://`, `ssh://`,
   `user@host:path` or `https://`. It may not start with `-`. Baton checks this when the remote
   is set and on every use of `remote.json`. It passes `--end-of-options` and
@@ -161,6 +166,11 @@ A ledger can live on a git ref, so agents on different hosts append to one order
   `ledger.jsonl` is that mirror's file. Alternatively, they push a normal commit on top that
   restores the file. Every other mirror then syncs as an extension of what it holds. Find out
   who could push before you trust the host again.
+  This only helps before a bad entry has spread. Once a well-formed, chained entry has synced
+  into the mirrors, restoring the ref can't remove it: mirrors refuse to go back. From a
+  non-member, such an entry is junk and harmless. If it is a forgery under a member's name,
+  every member must truncate its own mirror by hand, at the same entry, and the ref must be
+  restored to match.
 - **Federation (D2).** Each org runs its own remote. Citing another org's ledger is a later step.
 
 Commands: `baton remote set <url>` (then the first post creates the ref, or

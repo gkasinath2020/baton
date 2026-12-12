@@ -504,6 +504,15 @@ class Verifier:
             return check_sig(e, self._file(sub), verify_time=t.strftime("%Y%m%d%H%M%SZ"))
         return check_sig(e, self._file(sub))
 
+    def is_junk(self, e):
+        """Hallmark, #62: on a pinned charter, an entry under a name that isn't a member
+        when it was appended is junk anyone with write access could add (D16): listed, not
+        a failure. A bad signature under a member's name stays BAD: that's a forgery."""
+        if self.charter is None or e["seq"] <= self.charter["seq"] or e["act"] in ADMIN_ACTS:
+            return False
+        st = self.state_for(e["seq"])
+        return bool(st) and not any(signers_for(st, e["from"], ns) for ns in NAMESPACES)
+
     def members(self, at=None):
         return self.state if at is None else self.state_for(at + 1)
 
@@ -536,12 +545,16 @@ def signature_report(entries):
     """(bad, unsigned, verifier) for every entry: what verify prints."""
     v = verifier(entries)
     bad, unsigned = [], []
+    v.junk = []
     for e in entries:
         ok = v.check(e)
         if ok is None:
             unsigned.append(e["seq"])
         elif not ok:
-            bad.append(e["seq"])
+            if v.is_junk(e):
+                v.junk.append(e["seq"])
+            else:
+                bad.append(e["seq"])
     return bad, unsigned, v
 
 
@@ -901,6 +914,11 @@ def admin_problems(e, entries):
 def membership_gate(e, entries):
     """On a chartered ledger, refuse a post its author can't sign as a member (#25)."""
     v = verifier(entries)
+    if v.charter is None and v.rejected and os.path.exists(remote_path()):
+        # Hallmark, #62: rejecting a shared remote's charter means "not my team's ledger"
+        raise BatonError(f"you rejected this remote's charter (#{v.rejected[0]['seq']}): it "
+                         "isn't your team's ledger, so don't post to it. Point 'baton remote "
+                         "set' at your own. Nothing was written")
     if v.charter is None and v.unconfirmed is not None and e["act"] not in ADMIN_ACTS:
         # Hallmark, #62: a joiner posting before it pinned would land an entry that turns
         # BAD for everyone once membership is in force, and a shared ledger can't drop it.
@@ -914,8 +932,7 @@ def membership_gate(e, entries):
         raise BatonError(f"this ledger has a charter (#{u['seq']}, owner {u['owner']}) that "
                          "isn't pinned here. Get its hash from the owner and run 'baton pin "
                          f"<hash>' (it should be {u['hash'][:16]}...), and ask to be "
-                         "admitted; or, if it isn't your team's, 'baton pin --reject "
-                         f"{u['hash']}'. Nothing was written")
+                         "admitted. Nothing was written")
     if v.charter is None:
         return
     ns = MCP_NAMESPACE if e.get("via") == "mcp" else NAMESPACE
@@ -2182,7 +2199,7 @@ def cmd_verify(a):
     app = [e["seq"] for e in entries if e.get("via") == "mcp"]
     app_bad = [e["seq"] for e in entries if e.get("via") == "mcp" and e["act"] not in MCP_ACTS]
     print(f"chain: intact ({len(entries)} entries)")
-    print(f"signatures: {len(entries) - len(bad) - len(unsigned)} good, "
+    print(f"signatures: {len(entries) - len(bad) - len(unsigned) - len(v.junk)} good, "
           f"{len(bad)} BAD {bad or ''}, {len(unsigned)} unsigned {unsigned or ''}")
     print(f"guard would have blocked or modified: {hits or 'none'}"
           + (f"; could not check: {outages}" if outages else ""))
@@ -2198,6 +2215,9 @@ def cmd_verify(a):
               f"enforced and signatures are checked against {signers_path()}. If it is "
               f"genuine, confirm its hash with the owner, then: baton pin "
               f"{v.unconfirmed['hash']}")
+    if v.junk:
+        print(f"entries from non-members after the charter (junk anyone with write access "
+              f"could add; listed, not failures; --strict fails): {v.junk}")
     if v.rejected:
         print("membership entries this reader REJECTED (pin --reject; not failures): "
               + ", ".join(f"#{e['seq']}" for e in v.rejected))
@@ -2226,7 +2246,7 @@ def cmd_verify(a):
              f"{dets[-1].get('check', '?')} by {dets[-1].get('who', '?')}: "
              f"{dets[-1].get('why', '')}" if dets else "none"))
     if (bad or app_bad or cur_errs or bell_errs or pin_err or v.ignored or v.unconfirmed
-            or (a.strict and unsigned)):
+            or (a.strict and (unsigned or v.junk))):
         sys.exit(1)
 
 
@@ -2605,7 +2625,8 @@ def main(argv=None):
                    help="the recent window: the last N of each act (default 20)")
     s.set_defaults(fn=cmd_stats)
     s = sub.add_parser("verify", help="check the hash chain and every signature")
-    s.add_argument("--strict", action="store_true", help="also fail on unsigned entries")
+    s.add_argument("--strict", action="store_true",
+                   help="also fail on unsigned entries and non-member junk")
     s.set_defaults(fn=cmd_verify)
 
     a = p.parse_args(argv)

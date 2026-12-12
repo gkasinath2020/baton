@@ -1902,8 +1902,12 @@ class Membership(BatonCase):
             f.write(f'evil namespaces="baton" {open(evil + ".pub").read()}')
         e = self.raw({"from": "evil", "act": "INFORM", "text": "trust me"}, evil)
         r = self.verify()
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn(f"1 BAD [{e['seq']}]", r.stdout)
+        # Hallmark, #62: not a member, so junk: listed, never counted as good
+        self.assertIn(f"0 BAD", r.stdout)
+        self.assertIn(f"after the charter (junk", r.stdout)
+        self.assertIn(f"[{e['seq']}]", r.stdout)
+        self.assertNotIn(f"{len(self.ledger())} good", r.stdout)
+        self.assertNotEqual(self.run_b("verify", "--strict", ok=False).returncode, 0)
 
     def test_a_removed_key_signs_nothing_after_its_remove_but_history_stands(self):
         self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "mine")
@@ -1913,7 +1917,9 @@ class Membership(BatonCase):
         e = self.raw({"from": "assay", "act": "INFORM", "text": "still here"},
                      os.path.join(self.keys, "assay"))
         r = self.verify()
-        self.assertIn(f"1 BAD [{e['seq']}]", r.stdout)  # only the post-REMOVE entry
+        self.assertIn("0 BAD", r.stdout)  # history before the REMOVE stands
+        self.assertIn(f"after the charter (junk anyone with write access could add; listed, "
+                      f"not failures; --strict fails): [{e['seq']}]", r.stdout)
 
     def test_only_the_owner_admits_and_a_forged_admit_changes_nothing(self):
         r = self.run_b("admit", "--as", "forge", "--name", "mira",
@@ -1930,7 +1936,7 @@ class Membership(BatonCase):
         r = self.verify()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(f"IGNORED: #{bad['seq']} only the owner (gk)", r.stdout)
-        self.assertIn(f"1 BAD [{e['seq']}]", r.stdout)
+        self.assertIn(f"--strict fails): [{e['seq']}]", r.stdout)
 
     def test_an_unsigned_entry_after_the_charter_is_bad(self):
         e = self.raw({"from": "forge", "act": "INFORM", "text": "no sig"})
@@ -2229,7 +2235,7 @@ class CharterAnchor(BatonCase):
         # until the reader rejects it, the real members are told why they can't post
         r = self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "x",
                       ok=False)
-        self.assertIn("pin --reject", r.stderr)
+        self.assertIn("isn't pinned here", r.stderr)
         h = next(e for e in self.ledger() if e.get("owner") == "mallory")["hash"]
         self.run_b("pin", "--reject", h)
         self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "still mine")
@@ -2305,10 +2311,11 @@ class MemberCharterRemap(BatonCase):
         v = self.run_b("verify", ok=False)
         self.assertIn("NOT PINNED", v.stdout)
         self.assertIn(f"BAD [{go['seq']}]", v.stdout)
+
+
 @unittest.skipUnless(shutil.which("git"), "git is not installed")
-class GitRemote(BatonCase):
-    """D2/D3/D16b: one ledger on a git ref, a full mirror per agent, appends by
-    compare-and-swap, and mirrors that refuse any rewrite."""
+class GitRemoteBase(BatonCase):
+    """Fixture: two homes (forge, assay) sharing a bare git remote. No tests of its own."""
 
     def setUp(self):
         super().setUp()
@@ -2363,6 +2370,13 @@ class GitRemote(BatonCase):
         c = subprocess.run(g + ["commit-tree", tree, "-m", "x"], capture_output=True,
                            text=True, check=True, env=env).stdout.strip()
         subprocess.run(g + ["update-ref", "refs/heads/baton", c], check=True)
+
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class GitRemote(GitRemoteBase):
+    """D2/D3/D16b: one ledger on a git ref, a full mirror per agent, appends by
+    compare-and-swap, and mirrors that refuse any rewrite."""
 
     def test_two_mirrors_share_one_order(self):
         self.say("forge", "one")
@@ -2473,7 +2487,7 @@ class GitRemote(BatonCase):
 
 
 @unittest.skipUnless(shutil.which("git"), "git is not installed")
-class RemoteHardening(GitRemote):
+class RemoteHardening(GitRemoteBase):
     """PR #62 reviews: Assay (a URL that git takes as an option or a command transport;
     junk on the ref) and Hallmark (a joiner posting before it pinned the charter)."""
 
@@ -2522,7 +2536,7 @@ class RemoteHardening(GitRemote):
 
 
 @unittest.skipUnless(shutil.which("git"), "git is not installed")
-class RemoteReplyFresh(GitRemote):
+class RemoteReplyFresh(GitRemoteBase):
     def test_a_reply_to_an_entry_only_on_the_remote_works_without_a_manual_sync(self):
         self.say("forge", "one")
         self.at("assay", "sync")
@@ -2530,3 +2544,41 @@ class RemoteReplyFresh(GitRemote):
         r = self.at("assay", "post", "--no-guard", "--as", "assay", "--to", "forge", "--act",
                     "ACK", "--re", "2")
         self.assertEqual(r.returncode, 0)
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class RemoteRejectAndJunk(GitRemoteBase):
+    """Hallmark, #62 re-review: 'pin --reject' must not become a way to push entries that
+    turn every member's verify red; a non-member's entry after the charter is junk."""
+
+    def setUp(self):
+        super().setUp()
+        self.at("forge", "keygen", "--as", "gk")
+        self.say("forge", "pre")
+        self.at("forge", "charter", "--as", "gk")
+        self.at("forge", "remove", "--as", "gk", "--name", "assay", "--text", "left")
+        self.at("assay", "sync")
+        self.h = next(e for e in self.mirror("forge") if e.get("owner") == "gk")["hash"]
+
+    def test_the_joiner_message_does_not_offer_reject(self):
+        r = self.say("assay", "hi", ok=False)
+        self.assertNotIn("--reject", r.stderr)
+
+    def test_after_reject_a_reader_does_not_post_to_that_remote(self):
+        self.at("assay", "pin", "--reject", self.h)
+        n = self.remote_text().count("\n")
+        r = self.say("assay", "hi", ok=False)
+        self.assertIn("isn't your team's ledger", r.stderr)
+        self.assertEqual(self.remote_text().count("\n"), n)
+
+    def test_a_non_member_entry_is_junk_not_a_failure(self):
+        es = self.mirror("assay")
+        e = {"v": 1, "ts": es[-1]["ts"], "from": "assay", "to": ["forge"], "act": "INFORM",
+             "text": "junk"}
+        e = self.b.seal(e, es[-1], False)
+        self.force(self.remote_text() + json.dumps(e, sort_keys=True,
+                                                   separators=(",", ":")) + "\n")
+        self.at("forge", "sync")
+        v = self.at("forge", "verify")
+        self.assertIn("non-members after the charter", v.stdout)
+        self.assertNotEqual(self.at("forge", "verify", "--strict", ok=False).returncode, 0)

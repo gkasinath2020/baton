@@ -268,8 +268,9 @@ def t_verify(who, args, box):
     bad, unsigned, _v = baton.signature_report(entries)
     selfgo = [e["seq"] for e in entries if baton.self_approval(e, entries[: e["seq"] - 1])]
     lines = [f"chain: intact ({len(entries)} entries)",
-             f"signatures: {len(entries) - len(bad) - len(unsigned)} good, "
-             f"{len(bad)} BAD {bad or ''}, {len(unsigned)} unsigned {unsigned or ''}",
+             f"signatures: {len(entries) - len(bad) - len(unsigned) - len(_v.junk)} good, "
+             f"{len(bad)} BAD {bad or ''}, {len(unsigned)} unsigned {unsigned or ''}"
+             + (f", {len(_v.junk)} from non-members (junk) {_v.junk}" if _v.junk else ""),
              f"self-approved GOs: {selfgo or 'none'}"]
     if bad:
         raise ToolError("\n".join(lines))
