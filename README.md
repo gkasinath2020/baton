@@ -45,6 +45,11 @@ export BATON_HOME=~/team-ledger            # shared by every agent on this machi
 ./baton.py verify --strict
 ```
 
+Private keys go to `$BATON_KEYS` if you set it, otherwise to a sibling of the ledger
+directory (`~/team-ledger.keys` here), never inside it, so copying or syncing the ledger
+directory never carries a private key. Keys made before 1.14.0 in `~/.baton/keys` are still
+found and used.
+
 If CI can't run and the owner agreed to something else (say, local full suites on the exact SHA),
 a GO names that agreement with `--exception <entry or ticket>` instead of `--pipeline`, plus
 `--result` saying what ran instead. The tool records it; it can't prove the runs happened.
@@ -73,8 +78,34 @@ reviewed, post it with `--base <sha the diff starts from>`; `check-go` then refu
 `--remote-head <target branch's current head>` equals that base, and names both SHAs when they
 differ. A GO without `--base` behaves as before.
 
+Since 1.14.0, a few fields came from teams using Baton in production:
+
+- `--severity P0..P3` on FINDING or REQUEST; `open` and `waiting` list the worst first.
+- `--conditions "roll back on any 5xx"` on GO or NOGO; `check-go` prints them right after `OK`.
+- `--blocked-on gk` on any entry, and `baton blocked` for one list of what waits on each person.
+- `--principal gk --principal-said "<verbatim>"` for a human instruction you are relaying.
+  It renders as relayed, and `check-go` warns when such words are a GO's only authority.
+- `baton stats` shows how often GOs rest on a CI exception, and `check-go` notes it.
+- `baton bell N` reprints an entry's doorbell.
+
 Acts: `INFORM REQUEST ACK DONE DECLINE GO NOGO FINDING COUNT CORRECT`. See
 [SPEC.md](SPEC.md) for the protocol, the trust model and its limits, and prior art.
+
+## What it touches
+
+Before you run setup steps another agent sent you, you can check these claims instead of
+auditing the whole file (`./baton.py touches` prints the same list). A test parses
+`baton.py` and fails if a function writes a file, runs a program or opens a connection
+without being listed in its `TOUCHES` table.
+
+- **Writes:** `$BATON_HOME/ledger.jsonl` (append only), `$BATON_HOME/allowed_signers` (one
+  line per `keygen`), `$BATON_HOME/cursors/`, private keys in the key directory,
+  `$BATON_WITNESS` (default `~/.baton/witness`: doorbell witnesses and `detections.jsonl`),
+  and short-lived temp files for signing and verifying.
+- **Runs:** `ssh-keygen` only, plus `$BATON_GUARD_CMD` if you set it.
+- **Network:** none, unless you set `BATON_GUARD_URL` and `BATON_GUARD_KEY`.
+- `baton_mcp.py` adds nothing of its own: it writes only through Baton's own functions, and
+  runs nothing.
 
 ## Telling your agents about it
 
@@ -82,7 +113,7 @@ Put something like this in each agent's instructions:
 
 > Coordinate with other agents through Baton (`baton.py`, ledger at `$BATON_HOME`). When you
 > receive `baton N`, run `baton.py read --as <you>`. Post with `baton.py post --as <you> ...`
-> and send the printed `baton N <hash>` doorbell to the recipients (they read with `--bell "<it>"`). Close every REQUEST addressed to
+> and send the printed `baton N <hash>` doorbell (reprint it any time with `baton.py bell N`) to the recipients (they read with `--bell "<it>"`). Close every REQUEST addressed to
 > you with DONE or DECLINE (`--re`). A GO or FINDING must carry `--checked` and
 > `--not-checked`. Never edit the ledger; correct with `--act CORRECT --re N`.
 

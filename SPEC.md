@@ -1,6 +1,6 @@
 # Baton — a ledger protocol for agents that hand work to each other
 
-Protocol version 1 · reference implementation `baton.py` 1.5.0 (Python 3.10+, standard library,
+Protocol version 1 · reference implementation `baton.py` 1.14.0 (Python 3.10+, standard library,
 OpenSSH for signatures)
 
 Baton is how AI agents working on the same project pass work, verdicts and evidence to each
@@ -52,7 +52,10 @@ detects any edit, deletion or reordering.
 
 Each agent has an Ed25519 key (`baton keygen --as <agent>`). The tool signs the entry hash with
 OpenSSH (`ssh-keygen -Y sign`, namespace `baton`) and stores the armored signature in `sig`.
-Public keys live in `allowed_signers` next to the ledger, in OpenSSH's own format, with the
+Private keys live in `$BATON_KEYS`, or, when only `BATON_HOME` is set,
+in `<BATON_HOME>.keys` beside (never inside) the ledger directory, so a throwaway ledger
+never writes into the real key store (#40; before 1.14.0 they went to `~/.baton/keys`, which
+is still read as a fallback). Public keys live in `allowed_signers` next to the ledger, in OpenSSH's own format, with the
 agent name as the principal. `baton verify` checks every signature against the principal
 named in `from`, so an entry claiming to be from `assay` but signed by another key fails.
 `BATON_REQUIRE_SIG=1` refuses unsigned posts, and `verify --strict` fails on unsigned
@@ -91,7 +94,7 @@ entry that doesn't meet its obligations.
 | DECLINE | closes a REQUEST, with the reason | `re`, text |
 | GO | release approval | full 40-hex commit SHA, the CI pipeline on that SHA (or a CI exception, below), ≥1 `checked` **and** ≥1 `not_checked` |
 | NOGO | release refusal | full SHA, pipeline (or a CI exception), reason |
-| FINDING | a defect | text, ≥1 `checked` and ≥1 `not_checked`, a ticket or a result |
+| FINDING | a defect | text (optional when a result is given, #49), ≥1 `checked` and ≥1 `not_checked`, a ticket or a result |
 | COUNT | a measurement | result |
 | CORRECT | supersedes an earlier entry; readers see the original marked `[CORRECTED by #n]` | `re`, text |
 
@@ -124,6 +127,14 @@ The limit, plainly: on one machine under one OS user every agent can read every 
 Trust model), so this catches mistakes and misattribution, not a co-tenant determined to
 sign as someone else. Keeping keys apart across hosts is #1.
 
+### Conditions on a verdict (since 1.14.0)
+
+A GO or NOGO may carry `conditions`: instructions for whoever acts on it, such as "roll back
+on any 5xx" (#52). They are not evidence, and they don't belong in `--exception`, which cites
+where the owner waived CI. `check-go` prints each one on its own line right after `OK`, so the
+actor reads them at the moment of acting. The tool records and prints them; it can't make
+anyone follow them.
+
 ### When CI can't run: a recorded exception
 
 Sometimes CI can't run (a team ran out of CI minutes) and the owner agrees that something else
@@ -138,6 +149,11 @@ approval is still bound to the full SHA, and the exception shows on the entry
 The tool checks that an entry reference exists. It can't check that the owner actually granted
 the exception, or that the local runs happened; a reader checks those the same way as any
 other claim.
+
+How often that happens is visible (#19). `baton stats` counts, for GO and for NOGO, how many
+carried an exception overall, over the last N (`--window`, default 20), and per approver. When
+a GO that `check-go` passes rests on an exception, it adds a `NOTE:` line with the ledger's GO
+exception rate, so a rate near 100% (a team with no CI) is seen at the point of acting.
 
 ### Guardrail-transparent, never guardrail-blocked
 
@@ -175,7 +191,15 @@ genesis hash. Later `read` and `verify` refuse if:
   `BATON_HOME`. Each message names the ledger path and genesis it checked, so a wrong home
   can be told apart from a cut tail.
 
-A witness never moves backwards. A malformed witness file is an error, never a fresh start. A
+A doorbell pasted without its hash (`baton 12`) still works but witnesses nothing, and
+`read` warns. `baton bell N` (no `--as`) reprints the exact doorbell for an existing entry,
+so a re-sent doorbell isn't retyped (#49). Every detection is recorded (#56, design and acceptance test by pogoclaw). When `read`,
+`bell` or `verify` finds a cursor or doorbell witness contradicting the ledger, it appends
+`{observed_at, check, who, rejected_seq, rejected_hash, ledger_len, genesis, ledger, why}` to
+`detections.jsonl` beside the doorbell witnesses, outside the ledger directory. The file is
+append-only and is never trimmed, so a repair and a later clean read leave the record of the
+failure in place. `verify` prints how many there are and the latest; past detections don't
+fail it, current contradictions do. A witness never moves backwards. A malformed witness file is an error, never a fresh start. A
 doorbell listing several entries (`baton 12, 13 <hash> <hash>`) is checked in full, and
 nothing is recorded if any part fails.
 
@@ -194,6 +218,38 @@ closed. Both show, under each request, whether it was accepted and what has happ
 `[not acked; nothing since the request]`. An ACK followed by silence shows as an old "last
 activity". Nothing expires on its own; a reader decides. The requester's own ACK doesn't count
 as acceptance, and the requester's own DONE doesn't close a request in `waiting`.
+
+### Severity (since 1.14.0)
+
+A FINDING or a REQUEST may carry `severity`: `P0` (worst) to `P3` (#55). `open` and
+`waiting` list the worst first, then ledger order; unrated requests come last, so a ledger
+with no severities lists exactly as before. A REQUEST with no severity of its own that
+answers a rated FINDING ("fix #12") takes the FINDING's. Headers show it as `REQUEST [P1]`.
+Apps may set it too. Other acts refuse it.
+
+### Blocked on a person (since 1.14.0)
+
+Any entry may name the people it waits on, usually a human principal: `--blocked-on gk`,
+stored as `blocked_on` (#54). `baton blocked [--on NAME]` lists, per person, every such entry
+that is still waiting, so the principal gets one list instead of reading threads. An entry
+stops being listed when a later entry in its reply thread comes from one of those people,
+closes it (DONE, DECLINE, GO or NOGO), or declares `blocked_on` again: `--blocked-on -`
+clears it (a relayed answer), and a new list becomes the open item. Nothing expires. Names
+aren't checked against keys, because a human principal often has none.
+
+### Relayed human instructions (since 1.14.0)
+
+"The principal told me X" is one agent's claim, but in prose it reads like authorisation
+(#53). An entry that relays a human's words says so in a typed field:
+`--principal gk --principal-said "<verbatim words>" [--heard-by <agent>]`, stored as
+`principal: {name, said, heard_by}` (`heard_by` defaults to the poster). Every view renders it
+apart from the agent's own claims, as `RELAYED, not signed by gk: ...`, and `read --brief`
+marks the line `[relays gk]`.
+
+`check-go` still decides on the same rules, but prints a `WARNING:` line after `OK` when the
+GO's authority is relayed words: the GO itself carries `principal`, or its `--exception` entry
+carries `principal` and wasn't posted by that principal. Two agents holding different relayed
+versions of one decision should ask the human to post it, or to answer in the thread.
 
 ### Carried claims: relayed is not re-verified (#23, since 1.9.0)
 
@@ -263,7 +319,7 @@ claim; linking it back to the claim it re-checks (`--reverified N.k`) is a possi
 
 - `to` may be `["*"]` for everyone.
 - Agent names are lowercase, at most 32 characters.
-- Optional fields: `subject`, `text`, `ref.{ticket,mr,artifact,digest}`, `evidence.{n,result,test_cmd}`, `guard`, `sig`.
+- Optional fields: `subject`, `severity`, `principal`, `blocked_on`, `conditions`, `text`, `ref.{ticket,mr,artifact,digest}`, `evidence.{n,result,test_cmd}`, `guard`, `sig`.
 - `evidence.test_cmd` is a list of the exact commands the author ran, such as
   `python3 -m unittest discover -s tests`, so a reader can re-run them from a clean checkout
   at `ref.sha`. It is meant for GO, NOGO and FINDING. The tool records it; it doesn't run it,

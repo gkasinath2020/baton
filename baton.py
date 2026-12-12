@@ -34,7 +34,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -75,6 +75,38 @@ SHA40 = re.compile(r"^[0-9a-f]{40}$")
 DIGEST = re.compile(r"^(sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128})$")
 SEQREF = re.compile(r"^#?(\d+)$")
 NAME = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+#: #55: how bad a defect is, or how urgent a request. P0 is the worst. Only these acts take it.
+SEVERITIES = ("P0", "P1", "P2", "P3")
+SEVERITY_ACTS = {"FINDING", "REQUEST"}
+
+
+#: #46: everything this file touches outside its own process, so a recipient can check a
+#: few claims instead of auditing the code. tests/test_baton.py (Touches) parses this file
+#: and fails if a function writes a file, runs a program or opens a network connection
+#: without being listed here. Printed by ``baton touches``.
+TOUCHES = {
+    "writes": {
+        "append": "$BATON_HOME/ledger.jsonl (append only, under flock)",
+        "keygen": "the private key in the key directory (BATON_KEYS, or <BATON_HOME>.keys, "
+                  "or ~/.baton/keys) and one line appended to $BATON_HOME/allowed_signers",
+        "set_cursor": "$BATON_HOME/cursors/<agent>.json (atomic replace)",
+        "set_bell": "$BATON_WITNESS/<ledger id>/<agent>.json, default ~/.baton/witness",
+        "record_detection": "$BATON_WITNESS/<ledger id>/detections.jsonl (append only)",
+        "sign": "a temporary file holding the entry hash, in a private temp directory",
+        "check_sig": "a temporary file holding the signature, in a private temp directory",
+    },
+    "runs": {
+        "_ssh_keygen": "ssh-keygen (OpenSSH): -t ed25519 to make a key, -Y sign, -Y verify",
+        "guard": "the command in BATON_GUARD_CMD, only if you set it, with the post's text "
+                 "on stdin",
+    },
+    "network": {
+        "guard": "POST to $BATON_GUARD_URL/api/v1/guardrails/check, only if you set "
+                 "BATON_GUARD_URL and BATON_GUARD_KEY; nothing else uses the network",
+    },
+    "reads": "$BATON_HOME (ledger, allowed_signers, cursors), the key directory (only to "
+             "sign), $BATON_WITNESS, and the environment variables BATON_*",
+}
 
 
 class BatonError(Exception):
@@ -94,12 +126,32 @@ def signers_path():
     return os.path.join(home(), "allowed_signers")
 
 
+LEGACY_KEYS = "~/.baton/keys"
+
+
 def keys_dir():
-    return os.environ.get("BATON_KEYS", os.path.expanduser("~/.baton/keys"))
+    """Where private keys live (#40). ``BATON_KEYS`` if set. Otherwise, under a custom
+    ``BATON_HOME``, a sibling ``<BATON_HOME>.keys``: derived from the ledger, so a throwaway
+    ledger never writes into the real key store, and outside the ledger directory, so
+    copying or syncing that directory never carries a private key with it. With neither set,
+    ``~/.baton/keys`` as before."""
+    if os.environ.get("BATON_KEYS"):
+        return os.environ["BATON_KEYS"]
+    if os.environ.get("BATON_HOME"):
+        return os.path.abspath(home()).rstrip(os.sep) + ".keys"
+    return os.path.expanduser(LEGACY_KEYS)
 
 
 def key_path(who, mcp=False):
-    return os.path.join(keys_dir(), who + (".mcp" if mcp else ""))
+    """The key ``who`` signs with. Before #40, keys under a custom BATON_HOME went to
+    ``~/.baton/keys``; such a key is still found there (read only), so upgrading never turns
+    a signing agent into an unsigned one. ``keygen`` writes only to ``keys_dir()``."""
+    name = who + (".mcp" if mcp else "")
+    kp = os.path.join(keys_dir(), name)
+    legacy = os.path.join(os.path.expanduser(LEGACY_KEYS), name)
+    if not os.path.exists(kp) and not os.environ.get("BATON_KEYS") and os.path.exists(legacy):
+        return legacy
+    return kp
 
 
 def entry_namespace(entry):
@@ -125,7 +177,7 @@ def keygen(who, mcp=False):
     if not NAME.match(who):
         raise BatonError("agent names are lowercase letters, digits, - and _ (max 32)")
     os.makedirs(keys_dir(), mode=0o700, exist_ok=True)
-    kp = key_path(who, mcp)
+    kp = os.path.join(keys_dir(), who + (".mcp" if mcp else ""))  # never the legacy store
     ns = MCP_NAMESPACE if mcp else NAMESPACE
     if os.path.exists(kp):
         raise BatonError(f"{kp} already exists; refusing to overwrite a signing key")
@@ -332,8 +384,9 @@ def validate(e, entries):
         raise BatonError(f"{act} must reply to an entry (--re SEQ)")
     if e.get("re") and not any(x["seq"] == e["re"] for x in entries):
         raise BatonError(f"--re {e['re']} does not exist")
-    if needs_text and not e.get("text"):
-        raise BatonError(f"{act} needs --text")
+    # #49: a FINDING whose --result already says it all needs no --text.
+    if needs_text and not e.get("text") and not (act == "FINDING" and ev_result(e)):
+        raise BatonError(f"{act} needs --text" + (" (or --result)" if act == "FINDING" else ""))
     ref, ev = e.get("ref", {}), e.get("evidence", {})
     if act in ("GO", "NOGO"):
         if not SHA40.match(ref.get("sha", "")):
@@ -370,6 +423,23 @@ def validate(e, entries):
         if c.setdefault("role", role) != role:
             raise BatonError(f"--abandon {c['from']}.{c['k']}: role is derived ({role}), "
                              f"not {c['role']}")
+    pr = e.get("principal")
+    if pr is not None:
+        if not NAME.match(pr.get("name", "")) or not NAME.match(pr.get("heard_by", "")):
+            raise BatonError("--principal and --heard-by must be lowercase names")
+        if not pr.get("said"):
+            raise BatonError("--principal needs --principal-said: the verbatim words")
+    for n in e.get("blocked_on", []):
+        if not NAME.match(n):
+            raise BatonError(f"--blocked-on {n!r}: give lowercase names (or - to clear)")
+    if e.get("conditions") and act not in VERDICTS:
+        raise BatonError(f"--conditions is for GO and NOGO, not {act}")
+    if "severity" in e:
+        if act not in SEVERITY_ACTS:
+            raise BatonError(f"--severity is for {' and '.join(sorted(SEVERITY_ACTS))}, "
+                             f"not {act}")
+        if e["severity"] not in SEVERITIES:
+            raise BatonError(f"--severity must be one of {', '.join(SEVERITIES)} (P0 worst)")
     if ref.get("digest") and not DIGEST.match(ref["digest"]):
         raise BatonError("--digest must be lowercase sha256:<64 hex> or sha512:<128 hex>")
     if act in ("GO", "FINDING"):
@@ -387,6 +457,10 @@ def validate(e, entries):
         raise BatonError("FINDING needs --ticket or --result")
     if act == "COUNT" and not ev.get("result"):
         raise BatonError("COUNT needs --result")
+
+
+def ev_result(e):
+    return (e.get("evidence") or {}).get("result")
 
 
 # ---------------------------------------------------------------- guardrail (monitor only)
@@ -618,6 +692,11 @@ def render(e, sup=None, brief=False, entries=None):
     sup = sup or {}
     ref, ev, g = e.get("ref", {}), e.get("evidence", {}), e.get("guard", {})
     head = f"#{e['seq']} {e['ts'][11:16]}Z {e['from']}→{','.join(e['to'])} {e['act']}"
+    if e.get("severity"):
+        head += f" [{e['severity']}]"
+    if "blocked_on" in e:
+        head += (f" [blocked on {','.join(e['blocked_on'])}]" if e["blocked_on"]
+                 else " [unblocked]")
     if e.get("re"):
         head += f" re#{e['re']}"
     if e.get("subject"):
@@ -652,8 +731,14 @@ def render(e, sup=None, brief=False, entries=None):
             head += "  [has abandoned]"
         if flagged(g):
             head += f"  [guard: {g.get('action')}]"
+        if e.get("principal"):
+            head += f"  [relays {e['principal']['name']}]"
         return head
     lines = [head]
+    pr = e.get("principal")
+    if pr:  # #53: one agent's report of a human's words, never the human's own entry
+        lines.append(f"  RELAYED, not signed by {pr['name']}: {pr['name']} said (heard by "
+                     f"{pr['heard_by']}): \"{pr['said']}\"")
     if e.get("text"):
         lines += ["  " + ln for ln in e["text"].splitlines()]
     if ev.get("checked"):
@@ -679,6 +764,8 @@ def render(e, sup=None, brief=False, entries=None):
                      + f": {u['reason']}")
     for c in ev.get("test_cmd", []):
         lines.append(f"  test: {c}")
+    for c in e.get("conditions", []):
+        lines.append(f"  CONDITION: {c}")
     if ev.get("n") or ev.get("result"):
         lines.append(f"  n={ev.get('n', '-')} result: {ev.get('result', '-')}")
     if flagged(g):
@@ -736,18 +823,33 @@ def _closed_by(entries, poster_ok):
     return closed
 
 
+def severity_of(req, entries):
+    """A REQUEST's severity (#55): its own, else that of the FINDING it answers ("fix #12")."""
+    if req.get("severity"):
+        return req["severity"]
+    target = next((x for x in entries if x["seq"] == req.get("re")), None)
+    return (target or {}).get("severity") if (target or {}).get("act") == "FINDING" else None
+
+
+def by_severity(reqs, entries):
+    """P0 first, then P1..P3, then unrated; ledger order within each. Stable, so a ledger
+    with no severities lists exactly as before."""
+    rank = {p: i for i, p in enumerate(SEVERITIES)}
+    return sorted(reqs, key=lambda e: rank.get(severity_of(e, entries), len(SEVERITIES)))
+
+
 def open_requests(who, entries):
     """REQUESTs addressed to ``who`` that ``who`` has not closed (what ``who`` owes)."""
     closed = _closed_by(entries, lambda e: e["from"] == who)
-    return [e for e in entries if e["act"] == "REQUEST" and addressed_to(e, who)
-            and e["from"] != who and e["seq"] not in closed]
+    return by_severity([e for e in entries if e["act"] == "REQUEST" and addressed_to(e, who)
+                        and e["from"] != who and e["seq"] not in closed], entries)
 
 
 def waiting_requests(who, entries):
     """``who``'s own REQUESTs that nobody else has closed (what ``who`` is waiting on)."""
     closed = _closed_by(entries, lambda e: e["from"] != who)
-    return [e for e in entries if e["act"] == "REQUEST" and e["from"] == who
-            and e["seq"] not in closed]
+    return by_severity([e for e in entries if e["act"] == "REQUEST" and e["from"] == who
+                        and e["seq"] not in closed], entries)
 
 
 def request_status(req, entries, now=None):
@@ -769,6 +871,27 @@ def request_status(req, entries, now=None):
     last = ("nothing since the request" if newest["seq"] == req["seq"]
             else f"last activity #{newest['seq']} by {newest['from']} {_ago(newest['ts'], now)}")
     return f"[{head}; {last}]"
+
+
+def blocked_items(entries):
+    """#54: entries still waiting on a person: ``[(entry, names)]``, oldest first.
+
+    An entry that names ``blocked_on`` stays blocked until a later entry in its reply
+    thread (a) comes from one of those people (they answered on the ledger), (b) declares
+    ``blocked_on`` again, which replaces it (``--blocked-on -`` clears; a new list becomes
+    the open item), or (c) closes it: DONE, DECLINE, GO or NOGO. Nothing expires.
+    """
+    out = []
+    for e in entries:
+        if not e.get("blocked_on"):
+            continue
+        later = [x for x in entries if x["seq"] in _thread_of(e["seq"], entries)
+                 and x["seq"] > e["seq"]]
+        if any(x["from"] in e["blocked_on"] or "blocked_on" in x
+               or x["act"] in CLOSERS | VERDICTS for x in later):
+            continue
+        out.append((e, e["blocked_on"]))
+    return out
 
 
 def cursor_path(who):
@@ -825,6 +948,7 @@ def witness_error(who, entries, witness=None):
 def check_witness(who, entries, witness):
     err = witness_error(who, entries, witness)
     if err:
+        record_detection("cursor", who, witness[0], witness[1], err, entries)
         raise BatonError(err + ". Not moving the cursor; run `baton verify` and have a "
                          "human look before acting on this ledger.")
 
@@ -835,6 +959,10 @@ def load_witnessed(who, doorbell=None):
     witness = get_witness(who)
     bell = get_bell(who)  # #3 S2: also read before the ledger
     pairs = parse_doorbell(doorbell) if doorbell else []
+    if doorbell and not pairs:  # #49: an old-style or truncated doorbell witnesses nothing
+        print(f"baton: warning: doorbell {doorbell.strip()!r} has no hash, so it witnesses "
+              "nothing; ask the sender for the full 'baton N <hash>' (they can reprint it "
+              "with 'baton bell N')", file=sys.stderr)
     entries = load()
     check_witness(who, entries, witness)
     ring(who, pairs, entries, bell)
@@ -953,6 +1081,50 @@ def bell_witnesses():
     return out
 
 
+def detections_path():
+    """#56: where detections are recorded, beside the doorbell witnesses: OUTSIDE the ledger
+    directory, so rolling that directory back (or repairing it) can't erase them."""
+    return os.path.join(witness_dir(), ledger_id(), "detections.jsonl")
+
+
+def record_detection(check, who, seq, h, why, entries):
+    """Append one detection (pogoclaw, #56). Append-only: never rewritten, never trimmed, and
+    a later clean read leaves it in place, so a repair can't erase the record of the
+    failure it repaired. Failing to write it must not hide the failure itself."""
+    rec = {"observed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+           "check": check, "who": who, "rejected_seq": seq, "rejected_hash": h,
+           "ledger_len": len(entries), "genesis": genesis_id(entries),
+           "ledger": os.path.realpath(home()), "why": why}
+    try:
+        path = detections_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(rec, ensure_ascii=False) + "\n").encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        print(f"baton: warning: could not record the detection in {detections_path()}: "
+              f"{exc}", file=sys.stderr)
+
+
+def detections():
+    """Every recorded detection for this ledger; a line that can't be parsed is kept as text."""
+    path = detections_path()
+    if not os.path.exists(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    out.append({"why": f"(unparseable line: {line.strip()[:80]})"})
+    return out
+
+
 def cursor_witnesses():
     """Every reader's cursor, read now: {who: witness or the BatonError text} (#3)."""
     d = os.path.join(home(), "cursors")
@@ -966,13 +1138,16 @@ def cursor_witnesses():
     return out
 
 
-def cursor_witness_errors(witnesses, entries):
-    """Cursors snapshotted BEFORE ``entries`` were loaded, checked against them (#3)."""
+def cursor_witness_errors(witnesses, entries, record=False):
+    """Cursors snapshotted BEFORE ``entries`` were loaded, checked against them (#3).
+    With ``record``, each contradiction is also recorded as a detection (#56)."""
     errs = []
     for who, w in witnesses.items():
         err = w if isinstance(w, str) else witness_error(who, entries, w)
         if err:
             errs.append(err)
+            if record and not isinstance(w, str):
+                record_detection("cursor", who, w[0], w[1], err, entries)
     return errs
 
 
@@ -995,6 +1170,20 @@ def cmd_post(a):
     }
     if a.re:
         e["re"] = a.re
+    if a.severity:
+        e["severity"] = a.severity.strip().upper()
+    if a.principal or a.principal_said:
+        if not (a.principal and a.principal_said):
+            raise BatonError("--principal NAME and --principal-said \"<verbatim words>\" go "
+                             "together")
+        e["principal"] = {"name": a.principal.strip(), "said": a.principal_said.strip(),
+                          "heard_by": (a.heard_by or a.as_).strip()}
+    if a.blocked_on is not None:
+        b = a.blocked_on.strip()
+        e["blocked_on"] = [] if b == "-" else [n.strip() for n in b.split(",") if n.strip()]
+    conds = [c.strip() for c in a.conditions or [] if c.strip()]
+    if conds:
+        e["conditions"] = conds
     if a.subject:
         e["subject"] = a.subject
     if text:
@@ -1051,7 +1240,7 @@ def cmd_post(a):
         check_recipients(e["to"], entries)
     validate(e, entries)
     if not a.no_guard:
-        e["guard"] = guard(" ".join(x for x in (e.get("subject"), text) if x))
+        e["guard"] = guard(" ".join(x for x in (e.get("subject"), text or a.result) if x))
     e = append(e, require_sig=os.environ.get("BATON_REQUIRE_SIG") == "1")
     print(render(e))
     print(f"\ndoorbell: {doorbell(e)}")
@@ -1060,6 +1249,12 @@ def cmd_post(a):
 def doorbell(e):
     """What to send the recipients: the entry number and its hash, so each can witness it."""
     return f"baton {e['seq']} {e['hash'][:16]}"
+
+
+def doorbells(es):
+    """One doorbell for several entries: 'baton 12, 13 <h> <h>' (parse_doorbell's format)."""
+    return ("baton " + ", ".join(str(e["seq"]) for e in es) + " "
+            + " ".join(e["hash"][:16] for e in es))
 
 
 def parse_doorbell(text):
@@ -1090,6 +1285,10 @@ def ring(who, pairs, entries, old):
     for seq, h in [(None, None)] + pairs:
         err = bell_error(who, entries, old if seq is None else (seq, h, g))
         if err:
+            if seq is None:
+                record_detection("doorbell-witness", who, old[0], old[1], err, entries)
+            else:
+                record_detection("doorbell", who, seq, h, err, entries)
             raise BatonError(err + ". Nothing recorded; have a human look before acting on it.")
     if not pairs:
         return old
@@ -1102,7 +1301,23 @@ def ring(who, pairs, entries, old):
 
 def cmd_bell(a):
     """Check a doorbell against the ledger and keep the highest one, outside the ledger
-    directory (#3 S2)."""
+    directory (#3 S2). Without --as, reprint the exact doorbell for existing entries (#49),
+    so a re-sent doorbell never loses its hash to retyping."""
+    if not a.as_:
+        nums = []
+        for tok in re.split(r"[\s,;]+", " ".join(a.doorbell).strip()):
+            if tok in ("", "baton", "doorbell:"):
+                continue
+            if not re.fullmatch(r"#?\d{1,15}", tok):
+                raise BatonError(f"bell without --as reprints doorbells: give entry numbers, "
+                                 f"not {tok!r} (to CHECK a doorbell, pass --as <you>)")
+            nums.append(int(tok.lstrip("#")))
+        by = {e["seq"]: e for e in load()}
+        missing = [n for n in nums if n not in by]
+        if missing:
+            raise BatonError(f"no such entry: {', '.join(f'#{n}' for n in missing)}")
+        print(doorbells([by[n] for n in nums]))
+        return
     old = get_bell(a.as_)
     pairs = parse_doorbell(" ".join(a.doorbell))
     if not pairs:
@@ -1146,6 +1361,22 @@ def cmd_waiting(a):
         print(render(e, sup, entries=entries) + "\n  " + request_status(e, entries) + "\n")
     if not reqs:
         print(f"(nothing {a.as_} asked for is still open)")
+
+
+def cmd_blocked(a):
+    entries = load()
+    sup, now = superseded(entries), datetime.now(timezone.utc)
+    items = [(e, ns) for e, ns in blocked_items(entries) if not a.on or a.on in ns]
+    people = sorted({n for _, ns in items for n in ns})
+    for who in people:
+        mine = [e for e, ns in items if who in ns]
+        print(f"== waiting on {who}: {len(mine)}")
+        for e in mine:
+            print(render(e, sup, brief=True, entries=entries)
+                  + f"\n  [blocked {_ago(e['ts'], now)}]")
+        print()
+    if not items:
+        print("(nothing is blocked on " + (a.on if a.on else "anyone") + ")")
 
 
 def cmd_show(a):
@@ -1212,18 +1443,25 @@ def cmd_verify(a):
     print(f"self-approved GOs: {selfgo or 'none'}")
     print(f"app-posted (via mcp): {app or 'none'}"
           + (f"; WITH A REFUSED ACT: {app_bad}" if app_bad else ""))
-    cur_errs = cursor_witness_errors(witnesses, entries)
+    cur_errs = cursor_witness_errors(witnesses, entries, record=True)
     bell_errs = []
     for who, b in bells.items():
         err = b if isinstance(b, str) else bell_error(who, entries, b)
         if err:
             bell_errs.append(err)
+            if not isinstance(b, str):
+                record_detection("doorbell-witness", who, b[0], b[1], err, entries)
     print("cursors: " + ("; ".join(f"BROKEN: {x}" for x in cur_errs) if cur_errs
                          else "consistent with the ledger"))
     bdir = os.path.join(witness_dir(), ledger_id())
     print(f"doorbell witnesses in {bdir}: "
           + (", ".join(sorted(bells)) if bells else "none")
           + ("; " + "; ".join(f"BROKEN: {x}" for x in bell_errs) if bell_errs else ""))
+    dets = detections()
+    print(f"detections recorded in {detections_path()}: "
+          + (f"{len(dets)}; latest {dets[-1].get('observed_at', '?')} "
+             f"{dets[-1].get('check', '?')} by {dets[-1].get('who', '?')}: "
+             f"{dets[-1].get('why', '')}" if dets else "none"))
     if bad or app_bad or cur_errs or bell_errs or (a.strict and unsigned):
         sys.exit(1)
 
@@ -1295,6 +1533,66 @@ def check_go(seq, sha, entries, signer=None, remote_head=None):
     return None
 
 
+def exception_rates(entries, window=20):
+    """#19: how often verdicts rest on a CI exception, per act, overall and over the last
+    ``window`` of that act, and per approver. Read-only; counts what the ledger says."""
+    out = {}
+    for act in sorted(VERDICTS):
+        vs = [e for e in entries if e["act"] == act]
+        exc = lambda xs: sum(1 for e in xs if (e.get("ref") or {}).get("exception"))  # noqa
+        recent = vs[-window:]
+        per = {}
+        for e in vs:
+            n, x = per.get(e["from"], (0, 0))
+            per[e["from"]] = (n + 1, x + bool((e.get("ref") or {}).get("exception")))
+        out[act] = {"total": len(vs), "exception": exc(vs), "recent": len(recent),
+                    "recent_exception": exc(recent), "by": per}
+    return out
+
+
+def _rate(x, n):
+    return f"{x}/{n} ({round(100 * x / n)}%)" if n else "0/0"
+
+
+def cmd_stats(a):
+    entries = load()
+    for act, r in exception_rates(entries, a.window).items():
+        print(f"{act}: {_rate(r['exception'], r['total'])} with a CI exception; "
+              f"last {r['recent']}: {_rate(r['recent_exception'], r['recent'])}")
+        for who, (n, x) in sorted(r["by"].items()):
+            print(f"  {who}: {_rate(x, n)}")
+
+
+def relayed_authority(go, entries):
+    """#53: warnings when a GO's authority is a principal's words relayed by an agent, which
+    the principal never signed: the GO itself relays them, or its --exception entry does."""
+    out = []
+    pr = go.get("principal")
+    if pr:
+        out.append(f"this GO cites {pr['name']}'s words as relayed by {pr['heard_by']}; "
+                   f"{pr['name']} did not sign them")
+    m = SEQREF.match((go.get("ref") or {}).get("exception", ""))
+    x = next((y for y in entries if m and y["seq"] == int(m.group(1))), None)
+    if x and x.get("principal") and x["from"] != x["principal"]["name"]:
+        out.append(f"its CI exception #{x['seq']} rests only on {x['principal']['name']}'s "
+                   f"words as relayed by {x['principal']['heard_by']} (posted by {x['from']}); "
+                   f"confirm with {x['principal']['name']} before acting")
+    return out
+
+
+def cmd_touches(a):
+    print("baton.py touches only the following (#46); tests fail if code grows a write, a "
+          "subprocess or a network call that is not listed here.\n")
+    print("Reads: " + TOUCHES["reads"] + "\n")
+    for title, key in (("Writes", "writes"), ("Runs", "runs"), ("Network", "network")):
+        print(title + ":")
+        for fn, what in TOUCHES[key].items():
+            print(f"  - {what}   [{fn}()]")
+        print()
+    print("baton_mcp.py adds none of its own: it writes only through append() and "
+          "set_cursor(), and runs nothing.")
+
+
 def cmd_check_go(a):
     if a.remote_head and not SHA40.match(a.remote_head):
         raise BatonError("--remote-head must be a full 40-hex SHA "
@@ -1309,6 +1607,16 @@ def cmd_check_go(a):
             "; this GO names no --base, so --remote-head was not compared" if a.remote_head
             else "")
     print(f"OK: #{a.seq} is a signed CLI GO for {a.sha}{note}")
+    go = next(e for e in entries if e["seq"] == a.seq)
+    if (go.get("ref") or {}).get("exception"):  # #19: make the rate visible at the decision
+        r = exception_rates(entries)["GO"]
+        print(f"NOTE: this GO rests on a CI exception ({go['ref']['exception']}), not a "
+              f"pipeline; {_rate(r['exception'], r['total'])} of GOs on this ledger do, last "
+              f"{r['recent']}: {_rate(r['recent_exception'], r['recent'])}")
+    for w in relayed_authority(go, entries):
+        print(f"WARNING: {w}")
+    for c in go.get("conditions", []):  # #52: read at the moment of acting, not later
+        print(f"CONDITION from {go['from']}: {c}")
 
 
 def main(argv=None):
@@ -1329,6 +1637,8 @@ def main(argv=None):
     s.add_argument("--act", required=True, help=", ".join(ACTS))
     s.add_argument("--re", type=int)
     s.add_argument("--subject")
+    s.add_argument("--severity", metavar="P0..P3",
+                   help="FINDING or REQUEST: P0 (worst) to P3; open/waiting list by it (#55)")
     s.add_argument("--text", help="message text, or - to read stdin")
     s.add_argument("--sha")
     s.add_argument("--base", help="GO: the full SHA the reviewed diff starts from (#48); "
@@ -1350,6 +1660,20 @@ def main(argv=None):
     s.add_argument("--unavailable", action="append", metavar="'N.k REASON'",
                    help="you tried to re-verify claim N.k in this run and couldn't, and why "
                         "(#23); repeatable")
+    s.add_argument("--principal", metavar="NAME",
+                   help="relay a human's instruction: who said it (with --principal-said); "
+                        "rendered apart from your own claims (#53)")
+    s.add_argument("--principal-said", dest="principal_said", metavar="QUOTE",
+                   help="the principal's words, verbatim")
+    s.add_argument("--heard-by", dest="heard_by", metavar="AGENT",
+                   help="who heard them directly (default: you)")
+    s.add_argument("--blocked-on", dest="blocked_on", metavar="NAME[,NAME]",
+                   help="this waits on a person (often a human); 'baton blocked' lists it until "
+                        "they answer in its thread, it is closed, or a reply says "
+                        "--blocked-on - (#54)")
+    s.add_argument("--conditions", action="append", metavar="TEXT",
+                   help="GO/NOGO: a condition for whoever acts on it, e.g. 'roll back on any "
+                        "5xx'; check-go prints it next to OK (#52); repeatable")
     s.add_argument("--n", type=int)
     s.add_argument("--result")
     s.add_argument("--test-cmd", dest="test_cmd", action="append",
@@ -1382,11 +1706,18 @@ def main(argv=None):
         s.set_defaults(fn=fn)
 
     s = sub.add_parser("bell", help="check a doorbell ('baton N HASH') against the ledger and "
-                       "remember the highest one, outside the ledger dir (#3)")
-    s.add_argument("--as", dest="as_", required=True)
-    s.add_argument("doorbell", nargs="+", help="the doorbell as pasted, e.g. baton 12 3fa9c1...")
+                       "remember the highest one, outside the ledger dir (#3); without --as, "
+                       "reprint the doorbell for entry N (#49)")
+    s.add_argument("--as", dest="as_",
+                   help="check the doorbell as this agent; without it, reprint the doorbell "
+                        "for the given entry numbers (#49)")
+    s.add_argument("doorbell", nargs="+", help="the doorbell as pasted, e.g. baton 12 3fa9c1..., "
+                   "or (without --as) entry numbers to reprint")
     s.set_defaults(fn=cmd_bell)
 
+    s = sub.add_parser("blocked", help="what is waiting on a person, grouped by person (#54)")
+    s.add_argument("--on", metavar="NAME", help="only what waits on NAME")
+    s.set_defaults(fn=cmd_blocked)
     s = sub.add_parser("show")
     s.add_argument("seq", type=int, nargs="+")
     s.set_defaults(fn=cmd_show)
@@ -1405,6 +1736,14 @@ def main(argv=None):
                    help="the target branch's current head; required when the GO names a "
                         "--base, and must equal it (#48)")
     s.set_defaults(fn=cmd_check_go)
+    s = sub.add_parser("touches", help="what this tool reads, writes, runs and connects to "
+                       "(#46)")
+    s.set_defaults(fn=cmd_touches)
+    s = sub.add_parser("stats", help="how often GOs and NOGOs rest on a CI exception, "
+                       "overall, recently and per approver (#19)")
+    s.add_argument("--window", type=int, default=20, metavar="N",
+                   help="the recent window: the last N of each act (default 20)")
+    s.set_defaults(fn=cmd_stats)
     s = sub.add_parser("verify", help="check the hash chain and every signature")
     s.add_argument("--strict", action="store_true", help="also fail on unsigned entries")
     s.set_defaults(fn=cmd_verify)

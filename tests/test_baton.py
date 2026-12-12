@@ -1431,3 +1431,383 @@ class Guard(BatonCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeysFollowHome(BatonCase):
+    """#40: keygen under a custom BATON_HOME must not write into the real ~/.baton/keys."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake_home = os.path.join(self.tmp, "home")
+        os.makedirs(self.fake_home)
+        self.env.pop("BATON_KEYS")
+        self.env["HOME"] = self.fake_home
+
+    def test_keygen_with_only_baton_home_writes_beside_the_ledger(self):
+        r = self.run_b("keygen", "--as", "forge")
+        derived = self.env["BATON_HOME"] + ".keys"
+        self.assertTrue(os.path.exists(os.path.join(derived, "forge")), r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.fake_home, ".baton")))
+        self.post("--as", "forge", "--to", "*", "--act", "INFORM", "--text", "x")
+        self.assertIn("sig", self.ledger()[-1])
+        self.assertIn("1 good", self.run_b("verify", "--strict").stdout)
+
+    def test_a_key_made_before_the_fix_still_signs(self):
+        legacy = os.path.join(self.fake_home, ".baton", "keys")
+        self.env["BATON_KEYS"] = legacy
+        self.run_b("keygen", "--as", "forge")
+        del self.env["BATON_KEYS"]
+        self.post("--as", "forge", "--to", "*", "--act", "INFORM", "--text", "x")
+        self.assertIn("sig", self.ledger()[-1])
+        self.assertIn("1 good", self.run_b("verify", "--strict").stdout)
+
+    def test_baton_keys_still_wins(self):
+        self.env["BATON_KEYS"] = os.path.join(self.tmp, "explicit")
+        self.run_b("keygen", "--as", "forge")
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "explicit", "forge")))
+        self.assertFalse(os.path.exists(self.env["BATON_HOME"] + ".keys"))
+
+
+class SmallFixes49(BatonCase):
+    """#49: FINDING without --text when --result says it; reprint a doorbell; warn on a
+    doorbell with no hash."""
+
+    def test_finding_with_result_needs_no_text(self):
+        self.post("--as", "assay", "--to", "forge", "--act", "FINDING",
+                  "--result", "p95 timeout 31s on /export", "--checked", "prod logs",
+                  "--not-checked", "staging")
+        self.assertNotIn("text", self.ledger()[-1])
+
+    def test_finding_with_neither_is_still_refused(self):
+        r = self.post("--as", "assay", "--to", "forge", "--act", "FINDING", "--ticket", "T-1",
+                      "--checked", "a", "--not-checked", "b", ok=False)
+        self.assertIn("needs --text (or --result)", r.stderr)
+
+    def test_other_acts_still_need_text(self):
+        r = self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--result", "x",
+                      ok=False)
+        self.assertIn("INFORM needs --text", r.stderr)
+
+    def test_bell_reprints_the_exact_doorbell(self):
+        out = self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "a").stdout
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "b")
+        printed = out.strip().splitlines()[-1].removeprefix("doorbell: ")
+        self.assertEqual(self.run_b("bell", "1").stdout.strip(), printed)
+        both = self.run_b("bell", "#1", "2").stdout.strip()
+        h = [e["hash"][:16] for e in self.ledger()]
+        self.assertEqual(both, f"baton 1, 2 {h[0]} {h[1]}")
+        # and the reprint is accepted as a doorbell
+        self.run_b("read", "--as", "assay", "--bell", both)
+
+    def test_bell_reprint_of_a_missing_entry_is_refused(self):
+        r = self.run_b("bell", "9", ok=False)
+        self.assertIn("no such entry: #9", r.stderr)
+
+    def test_read_warns_on_a_doorbell_without_a_hash(self):
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "a")
+        r = self.run_b("read", "--as", "assay", "--bell", "baton 1")
+        self.assertIn("has no hash", r.stderr)
+        self.assertIn("baton bell N", r.stderr)
+        r = self.run_b("read", "--as", "assay", "--bell",
+                       f"baton 1 {self.ledger()[0]['hash'][:16]}")
+        self.assertNotIn("warning", r.stderr)
+
+
+class Severity(BatonCase):
+    """#55: FINDING/REQUEST severity, and open/waiting list the worst first."""
+
+    def req(self, text, *extra):
+        self.post("--as", "forge", "--to", "assay", "--act", "REQUEST", "--text", text, *extra)
+
+    def test_open_and_waiting_list_the_worst_first_then_ledger_order(self):
+        self.req("cosmetic", "--severity", "P3")
+        self.req("unrated")
+        self.req("outage", "--severity", "p0")
+        self.req("timeout", "--severity", "P1")
+        self.req("also p1", "--severity", "P1")
+        want = ["outage", "timeout", "also p1", "cosmetic", "unrated"]
+        for cmd, who in (("open", "assay"), ("waiting", "forge")):
+            out = self.run_b(cmd, "--as", who).stdout
+            pos = [out.index(t) for t in want]
+            self.assertEqual(pos, sorted(pos), (cmd, out))
+        self.assertIn("REQUEST [P0]", self.run_b("show", "3").stdout)
+
+    def test_a_request_answering_a_rated_finding_inherits_its_severity(self):
+        self.post("--as", "assay", "--to", "forge", "--act", "REQUEST", "--text", "unrated")
+        self.post("--as", "assay", "--to", "forge", "--act", "FINDING", "--result", "500s",
+                  "--checked", "logs", "--not-checked", "db", "--severity", "P0")
+        self.post("--as", "assay", "--to", "forge", "--act", "REQUEST", "--re", "2",
+                  "--text", "fix it")
+        out = self.run_b("open", "--as", "forge").stdout
+        self.assertTrue(out.startswith("#3"), out)
+
+    def test_severity_is_refused_on_other_acts_and_bad_values(self):
+        r = self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "x",
+                      "--severity", "P1", ok=False)
+        self.assertIn("--severity is for FINDING and REQUEST", r.stderr)
+        r = self.post("--as", "forge", "--to", "assay", "--act", "REQUEST", "--text", "x",
+                      "--severity", "P9", ok=False)
+        self.assertIn("P0, P1, P2, P3", r.stderr)
+
+
+class Conditions(BatonCase):
+    """#52: GO/NOGO conditions travel with the approval and check-go prints them at OK."""
+
+    def setUp(self):
+        super().setUp()
+        for who in ("forge", "assay"):
+            self.run_b("keygen", "--as", who)
+
+    def go(self, *extra, ok=True):
+        return self.post("--as", "assay", "--to", "forge", "--act", "GO", "--sha", SHA,
+                         "--pipeline", "7", "--checked", "ci", "--not-checked", "prod",
+                         *extra, ok=ok)
+
+    def test_check_go_prints_each_condition_after_ok(self):
+        self.go("--conditions", "roll back on any 5xx", "--conditions", "ping me at steady state")
+        r = self.run_b("check-go", "1", "--sha", SHA)
+        lines = r.stdout.strip().splitlines()
+        self.assertTrue(lines[0].startswith("OK: #1"))
+        self.assertEqual(lines[1:], ["CONDITION from assay: roll back on any 5xx",
+                                     "CONDITION from assay: ping me at steady state"])
+        self.assertIn("CONDITION: roll back on any 5xx", self.run_b("show", "1").stdout)
+
+    def test_a_go_without_conditions_prints_only_ok(self):
+        self.go()
+        self.assertEqual(len(self.run_b("check-go", "1", "--sha", SHA).stdout.strip()
+                             .splitlines()), 1)
+
+    def test_conditions_are_refused_outside_verdicts(self):
+        r = self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "x",
+                      "--conditions", "y", ok=False)
+        self.assertIn("--conditions is for GO and NOGO", r.stderr)
+
+
+class ExceptionRate(BatonCase):
+    """#19: how often verdicts carry a CI exception, and a note on check-go when one does."""
+
+    def setUp(self):
+        super().setUp()
+        for who in ("forge", "assay", "mira"):
+            self.run_b("keygen", "--as", who)
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "no CI here")
+
+    def verdict(self, who, act, exception):
+        how = (["--exception", "1", "--result", "local 10/10"] if exception
+               else ["--pipeline", "9"])
+        extra = ["--checked", "x", "--not-checked", "y"] if act == "GO" else ["--text", "no"]
+        self.post("--as", who, "--to", "forge", "--act", act, "--sha", SHA, *how, *extra)
+
+    def test_stats_counts_per_act_recent_window_and_approver(self):
+        self.verdict("assay", "GO", False)
+        self.verdict("assay", "GO", True)
+        self.verdict("mira", "GO", True)
+        self.verdict("mira", "NOGO", False)
+        out = self.run_b("stats", "--window", "2").stdout
+        self.assertIn("GO: 2/3 (67%) with a CI exception; last 2: 2/2 (100%)", out)
+        self.assertIn("  assay: 1/2 (50%)", out)
+        self.assertIn("  mira: 1/1 (100%)", out)
+        self.assertIn("NOGO: 0/1 (0%) with a CI exception", out)
+
+    def test_check_go_notes_an_exception_and_the_rate(self):
+        self.verdict("assay", "GO", False)
+        self.verdict("assay", "GO", True)
+        r = self.run_b("check-go", "3", "--sha", SHA)
+        self.assertIn("NOTE: this GO rests on a CI exception (1)", r.stdout)
+        self.assertIn("1/2 (50%) of GOs", r.stdout)
+        self.assertNotIn("NOTE", self.run_b("check-go", "2", "--sha", SHA).stdout)
+
+
+class Blocked(BatonCase):
+    """#54: --blocked-on and 'baton blocked', the principal's one list."""
+
+    def p(self, *args):
+        return self.post("--allow-unregistered", *args)
+
+    def test_listed_until_the_person_answers_or_it_is_closed_or_cleared(self):
+        self.p("--as", "mira", "--to", "forge", "--act", "REQUEST", "--text", "need test pw",
+               "--blocked-on", "gk")
+        self.p("--as", "mira", "--to", "forge", "--act", "FINDING", "--result", "db host?",
+               "--checked", "a", "--not-checked", "b", "--blocked-on", "gk,ops")
+        self.p("--as", "forge", "--to", "mira", "--act", "REQUEST", "--text", "pick region",
+               "--blocked-on", "ops")
+        out = self.run_b("blocked").stdout
+        self.assertIn("== waiting on gk: 2", out)
+        self.assertIn("== waiting on ops: 2", out)
+        self.assertIn("[blocked on gk]", out)
+        only = self.run_b("blocked", "--on", "ops").stdout
+        self.assertNotIn("need test pw", only)
+        # gk answers #1 on the ledger; #2 is closed; #3 is cleared by a relayed answer
+        self.p("--as", "gk", "--to", "mira", "--act", "INFORM", "--re", "1", "--text", "pw set")
+        self.p("--as", "forge", "--to", "mira", "--act", "DONE", "--re", "2", "--text", "host b")
+        self.p("--as", "forge", "--to", "mira", "--act", "INFORM", "--re", "3",
+               "--text", "ops said eu-west", "--blocked-on", "-")
+        self.assertIn("nothing is blocked on anyone", self.run_b("blocked").stdout)
+        self.assertIn("[unblocked]", self.run_b("show", "6").stdout)
+
+    def test_a_reply_that_reblocks_becomes_the_open_item(self):
+        self.p("--as", "mira", "--to", "forge", "--act", "REQUEST", "--text", "x",
+               "--blocked-on", "gk")
+        self.p("--as", "forge", "--to", "mira", "--act", "INFORM", "--re", "1",
+               "--text", "now waiting on legal", "--blocked-on", "legal")
+        out = self.run_b("blocked").stdout
+        self.assertNotIn("waiting on gk", out)
+        self.assertIn("== waiting on legal: 1", out)
+
+    def test_bad_names_are_refused(self):
+        r = self.post("--as", "mira", "--to", "forge", "--act", "REQUEST", "--text", "x",
+                      "--blocked-on", "Big Boss", "--allow-unregistered", ok=False)
+        self.assertIn("give lowercase names", r.stderr)
+
+
+class RelayedPrincipal(BatonCase):
+    """#53: a relayed human instruction is typed, rendered apart, and check-go warns when it
+    is a GO's only authority."""
+
+    def setUp(self):
+        super().setUp()
+        for who in ("forge", "assay"):
+            self.run_b("keygen", "--as", who)
+
+    def test_relayed_words_render_apart_and_default_heard_by_to_the_poster(self):
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "per gk",
+                  "--principal", "gk", "--principal-said", "ship without CI tonight")
+        e = self.ledger()[-1]
+        self.assertEqual(e["principal"], {"name": "gk", "said": "ship without CI tonight",
+                                          "heard_by": "forge"})
+        out = self.run_b("show", "1").stdout
+        self.assertIn('RELAYED, not signed by gk: gk said (heard by forge): '
+                      '"ship without CI tonight"', out)
+        self.assertIn("[relays gk]", self.run_b("read", "--as", "assay", "--brief").stdout)
+
+    def test_check_go_warns_when_the_exception_rests_on_relayed_words(self):
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "waiver",
+                  "--principal", "gk", "--principal-said", "skip CI", "--heard-by", "mira")
+        self.post("--as", "assay", "--to", "forge", "--act", "GO", "--sha", SHA,
+                  "--exception", "1", "--result", "local 5/5", "--checked", "a",
+                  "--not-checked", "b")
+        r = self.run_b("check-go", "2", "--sha", SHA)
+        self.assertTrue(r.stdout.startswith("OK"))
+        self.assertIn("WARNING: its CI exception #1 rests only on gk's words as relayed by "
+                      "mira (posted by forge)", r.stdout)
+
+    def test_no_warning_when_the_principal_posted_it_or_nothing_is_relayed(self):
+        self.post("--as", "gk", "--to", "assay", "--act", "INFORM", "--text", "skip CI",
+                  "--allow-unregistered", "--principal", "gk", "--principal-said", "skip CI")
+        self.post("--as", "assay", "--to", "forge", "--act", "GO", "--sha", SHA,
+                  "--exception", "1", "--result", "local 5/5", "--checked", "a",
+                  "--not-checked", "b")
+        self.assertNotIn("WARNING", self.run_b("check-go", "2", "--sha", SHA).stdout)
+
+    def test_check_go_warns_when_the_go_itself_relays_the_authority(self):
+        self.post("--as", "assay", "--to", "forge", "--act", "GO", "--sha", SHA,
+                  "--pipeline", "3", "--checked", "a", "--not-checked", "b",
+                  "--principal", "gk", "--principal-said", "approve it")
+        self.assertIn("WARNING: this GO cites gk's words as relayed by assay; gk did not "
+                      "sign them", self.run_b("check-go", "1", "--sha", SHA).stdout)
+
+    def test_flags_go_together(self):
+        r = self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "x",
+                      "--principal", "gk", ok=False)
+        self.assertIn("go together", r.stderr)
+
+
+class Detections(BatonCase):
+    """#56 (pogoclaw's acceptance test): a witness detection is recorded outside the ledger,
+    and survives the repair."""
+
+    def det_file(self):
+        root = self.env["BATON_WITNESS"]
+        (lid,) = os.listdir(root)
+        return os.path.join(root, lid, "detections.jsonl")
+
+    def dets(self):
+        with open(self.det_file()) as f:
+            return [json.loads(x) for x in f if x.strip()]
+
+    def test_truncation_is_recorded_and_the_record_survives_repair(self):
+        for t in ("a", "b", "c"):
+            self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", t)
+        self.run_b("read", "--as", "assay")
+        full = self.ledger()
+        self.write_ledger(full[:2])                      # induce truncation
+        r = self.run_b("read", "--as", "assay", ok=False)
+        self.assertIn("truncated", r.stderr)
+        self.assertEqual(self.run_b("verify", ok=False).returncode, 1)
+        d = self.dets()
+        self.assertEqual({x["check"] for x in d}, {"cursor"})
+        self.assertTrue(all(x["rejected_seq"] == 3 and x["rejected_hash"] == full[2]["hash"]
+                            for x in d), d)
+        self.assertEqual(d[0]["ledger_len"], 2)
+        self.write_ledger(full)                          # repair
+        self.run_b("read", "--as", "assay")
+        out = self.run_b("verify").stdout
+        self.assertEqual(len(self.dets()), len(d))       # still there after a clean read
+        self.assertIn(f"detections recorded in {self.det_file()}: {len(d)}", out)
+        self.assertFalse(self.det_file().startswith(self.env["BATON_HOME"]))
+
+    def test_a_bad_doorbell_is_recorded(self):
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "a")
+        self.run_b("read", "--as", "assay", "--bell", "baton 1 " + "0" * 16, ok=False)
+        (d,) = self.dets()
+        self.assertEqual((d["check"], d["rejected_seq"], d["rejected_hash"]),
+                         ("doorbell", 1, "0" * 16))
+
+    def test_a_clean_ledger_records_nothing(self):
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "a")
+        self.run_b("read", "--as", "assay")
+        last = self.run_b("verify").stdout.splitlines()[-1]
+        self.assertTrue(last.startswith("detections recorded in ") and last.endswith(": none"),
+                        last)
+
+
+class Touches(BatonCase):
+    """#46: the published 'what this touches' statement matches the code."""
+
+    WRITE = ("os.open", "os.replace", "os.makedirs", "os.remove", "os.unlink", "os.rename",
+             "shutil.", "tempfile.")
+    RUN = ("subprocess.", "os.system", "os.popen", "os.exec", "os.spawn")
+    NET = ("urllib.request.urlopen", "socket.", "http.client.")
+
+    def sites(self, path):
+        import ast
+        with open(path) as f:
+            tree = ast.parse(f.read())
+        found = {"writes": set(), "runs": set(), "network": set()}
+        for fn in ast.walk(tree):
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            for n in ast.walk(fn):
+                if not isinstance(n, ast.Call):
+                    continue
+                f = ast.unparse(n.func)
+                mode = (ast.unparse(n.args[1]) if len(n.args) > 1 else
+                        next((ast.unparse(k.value) for k in n.keywords if k.arg == "mode"), ""))
+                if f.startswith(self.WRITE) or (f == "open" and any(c in mode for c in "wax+")):
+                    found["writes"].add(fn.name)
+                if f.startswith(self.RUN):
+                    found["runs"].add(fn.name)
+                if f.startswith(self.NET):
+                    found["network"].add(fn.name)
+        return found
+
+    def test_every_write_run_and_network_call_in_baton_is_declared(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        found = self.sites(BATON)
+        for kind in ("writes", "runs", "network"):
+            self.assertEqual(found[kind], set(baton.TOUCHES[kind]),
+                             f"{kind}: update TOUCHES in baton.py (and README) to match")
+
+    def test_the_mcp_server_has_none_of_its_own(self):
+        path = os.path.join(ROOT, "baton_mcp.py")
+        self.assertEqual(self.sites(path), {"writes": set(), "runs": set(), "network": set()})
+        with open(path) as f:
+            src = f.read()
+        for mod in ("subprocess", "urllib", "socket", "http.client", "shutil"):
+            self.assertNotIn(f"import {mod}", src)
+
+    def test_touches_prints_the_statement(self):
+        out = self.run_b("touches").stdout
+        for word in ("ssh-keygen", "BATON_GUARD_URL", "ledger.jsonl", "detections.jsonl"):
+            self.assertIn(word, out)

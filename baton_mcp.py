@@ -148,6 +148,8 @@ POST_TOOL = {
             "text": {"type": "string", "maxLength": MAX_POST_CHARS},
             "re": {"type": "integer", "minimum": 1},
             "subject": {"type": "string", "maxLength": 200},
+            "severity": {"type": "string", "enum": list(baton.SEVERITIES),
+                         "description": "FINDING or REQUEST only: P0 (worst) to P3"},
             "ticket": {"type": "string", "maxLength": 100},
             "sha": {"type": "string", "pattern": SHA40},
             "checked": {"type": "array", "items": _STR, "minItems": 1, "maxItems": 10},
@@ -294,7 +296,7 @@ def t_post(who, args, box):
                         f"{MAX_POSTS_PER_HOUR}); nothing was written")
     e = {"v": baton.VERSION, "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "from": who, "to": to,
          "act": args["act"], "via": "mcp"}
-    for k in ("re", "subject", "text"):
+    for k in ("re", "subject", "text", "severity"):
         if args.get(k):
             e[k] = args[k]
     ref = {k: args[k].strip() for k in ("ticket", "sha") if args.get(k, "").strip()}
