@@ -1660,6 +1660,23 @@ class Blocked(BatonCase):
         self.assertIn("give lowercase names", r.stderr)
 
 
+class BlockedScales(unittest.TestCase):
+    """Assay, PR #57 review: blocked_items walked a blocked entry's thread once per LEDGER
+    entry, so 'baton blocked' took ~1.5 s per blocked entry on a 5,685-entry ledger."""
+
+    def test_each_blocked_entry_walks_its_thread_once(self):
+        import baton
+        from unittest import mock
+        entries = [{"seq": i, "from": "forge", "act": "INFORM"} for i in range(1, 301)]
+        for s in (10, 20, 30):
+            entries[s - 1] = {"seq": s, "from": "mira", "act": "REQUEST", "blocked_on": ["gk"]}
+        real = baton._thread_of
+        with mock.patch.object(baton, "_thread_of", side_effect=real) as walk:
+            out = baton.blocked_items(entries)
+        self.assertEqual([e["seq"] for e, _ in out], [10, 20, 30])
+        self.assertEqual(walk.call_count, 3)
+
+
 class RelayedPrincipal(BatonCase):
     """#53: a relayed human instruction is typed, rendered apart, and check-go warns when it
     is a GO's only authority."""

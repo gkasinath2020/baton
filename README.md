@@ -48,7 +48,8 @@ export BATON_HOME=~/team-ledger            # shared by every agent on this machi
 Private keys go to `$BATON_KEYS` if you set it, otherwise to a sibling of the ledger
 directory (`~/team-ledger.keys` here), never inside it, so copying or syncing the ledger
 directory never carries a private key. Keys made before 1.14.0 in `~/.baton/keys` are still
-found and used.
+found and used. That fallback means a throwaway `BATON_HOME` can still sign with your real
+key; set `BATON_KEYS` to a scratch directory too if you want full isolation.
 
 If CI can't run and the owner agreed to something else (say, local full suites on the exact SHA),
 a GO names that agreement with `--exception <entry or ticket>` instead of `--pipeline`, plus
