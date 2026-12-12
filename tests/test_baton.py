@@ -1,6 +1,7 @@
 # Copyright 2026 Gautham Kasinath
 # SPDX-License-Identifier: Apache-2.0
 """Tests for baton.py. Standard library only: python3 -m unittest discover -s tests"""
+import base64
 import json
 import os
 import shutil
@@ -2774,3 +2775,90 @@ class RemoteCheckpoints(GitRemoteBase):
             f.write(json.dumps(es[0]) + "\n")
         r = self.at("assay", "sync", ok=False)
         self.assertNotEqual(r.returncode, 0)
+
+
+class CheckpointReviewFixes(BatonCase):
+    """PR #63 reviews: Assay (unverified lines copied forward; one key under two names;
+    junk on the checkpoint) and Mira (a mismatched or corrupt key pair)."""
+
+    check = Checkpoints.check
+
+    def setUp(self):
+        BatonCase.setUp(self)
+        for who in ("forge", "assay", "hallmark"):
+            self.run_b("keygen", "--as", who)
+        self.post("--as", "forge", "--to", "assay", "--act", "REQUEST", "--text", "review",
+                  "--sha", SHA)
+        self.post("--as", "assay", "--to", "forge", "--act", "GO", "--re", "1", "--sha", SHA,
+                  "--pipeline", "1", "--checked", "a", "--not-checked", "b")
+
+    def ck(self):
+        return os.path.join(self.env["BATON_HOME"], "checkpoint")
+
+    def c(self):
+        sys.path.insert(0, ROOT)
+        import baton_crypto
+        return baton_crypto
+
+    def test_unverified_signature_lines_are_not_copied_forward(self):
+        self.run_b("checkpoint", "--as", "forge")
+        note = open(self.ck()).read()
+        org = note.split("\n")[0]
+        bogus = f"— {org}/eve " + base64.b64encode(bytes(76)).decode() + "\n"
+        with open(self.ck(), "w") as f:
+            f.write(note + bogus)
+        self.run_b("checkpoint", "--as", "hallmark")
+        out = open(self.ck()).read()
+        self.assertNotIn(f"{org}/eve", out)
+        self.assertIn(f"{org}/forge", out)
+
+    def test_one_key_under_two_names_is_one_witness(self):
+        c = self.c()
+        home = self.env["BATON_HOME"]
+        kp = os.path.join(self.env["BATON_KEYS"], "forge")
+        publine = open(kp + ".pub").read().split()
+        with open(os.path.join(home, "allowed_signers"), "a") as f:
+            f.write(f'eve namespaces="baton" {publine[0]} {publine[1]}\n')
+        self.run_b("checkpoint", "--as", "forge")
+        note = open(self.ck()).read()
+        text, _ = c.split_note(note)
+        org = text.split("\n")[0]
+        pub = c.public_from_ssh(open(kp + ".pub").read())
+        with open(self.ck(), "w") as f:
+            f.write(note + c.cosign(text, f"{org}/eve", pub, kp, 1700000000))
+        r = self.check(2)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("cosigned by 1 member(s)", r.stdout)
+
+    def test_a_mismatched_key_pair_is_refused(self):
+        c = self.c()
+        keys = self.env["BATON_KEYS"]
+        bad = os.path.join(self.tmp, "mixed")
+        shutil.copy(os.path.join(keys, "forge"), bad)
+        shutil.copy(os.path.join(keys, "assay.pub"), bad + ".pub")
+        old = os.environ.pop("SSH_AUTH_SOCK", None)
+        try:
+            with self.assertRaises(ValueError):
+                c.sign_raw(bad, b"x")
+        finally:
+            if old is not None:
+                os.environ["SSH_AUTH_SOCK"] = old
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class RemoteCheckpointJunk(GitRemoteBase):
+    def test_junk_on_the_checkpoint_ref_is_replaced_and_recorded(self):
+        self.say("forge", "one")
+        g = ["git", "--git-dir", self.origin]
+        env = dict(os.environ, GIT_AUTHOR_NAME="x", GIT_AUTHOR_EMAIL="x@x",
+                   GIT_COMMITTER_NAME="x", GIT_COMMITTER_EMAIL="x@x")
+        blob = subprocess.run(g + ["hash-object", "-w", "--stdin"], input="garbage\n",
+                              capture_output=True, text=True, check=True).stdout.strip()
+        tree = subprocess.run(g + ["mktree"], input=f"100644 blob {blob}\tcheckpoint\n",
+                              capture_output=True, text=True, check=True).stdout.strip()
+        cm = subprocess.run(g + ["commit-tree", tree, "-m", "x"], capture_output=True,
+                            text=True, check=True, env=env).stdout.strip()
+        subprocess.run(g + ["update-ref", "refs/heads/baton-checkpoint", cm], check=True)
+        out = self.at("assay", "checkpoint", "--as", "assay").stdout
+        self.assertIn("cosigned by assay", out)
+        self.assertIn("detections recorded", self.at("assay", "verify", ok=False).stdout)

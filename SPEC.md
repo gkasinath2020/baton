@@ -213,6 +213,14 @@ a GO. Checkpoints catch that.
   equals the root this reader computes for that prefix, cosigned by k members other than the
   GO's author. A host that split the view can't get members on both sides to cosign one
   checkpoint.
+  - A cosignature says only "this is the history I hold". It does **not** mean the cosigner
+    approves the GO.
+  - One key listed under two names counts as one witness.
+- **Only verified signatures travel.** When a member adds its cosignature, it copies forward
+  only the lines that verify (the owner's log signature and members' cosignatures). If the
+  published checkpoint doesn't parse, or no member signed it, the next member to cosign
+  replaces it and records a detection. A member-signed checkpoint that disagrees with this
+  reader's mirror is refused.
 - **Raw Ed25519 without a dependency.** `ssh-keygen -Y` can't make a C2SP signature, so
   `baton_crypto.py` does it, standard library only.
   - Verifying is pure-Python RFC 8032.

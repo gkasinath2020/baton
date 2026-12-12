@@ -173,7 +173,9 @@ def seed_from_ssh_private(path):
     for _ in range(n):
         _, i = _ssh_string(b, i)
     priv, _ = _ssh_string(b, i)
-    j = 8  # two check ints
+    if priv[0:4] != priv[4:8]:  # Mira, #63: the two check ints must match
+        raise ValueError("corrupt private key (check ints differ)")
+    j = 8
     kind, j = _ssh_string(priv, j)
     if kind != b"ssh-ed25519":
         raise ValueError("not an ed25519 key")
@@ -225,10 +227,16 @@ def sign_raw(keyfile, msg):
     ssh-agent if it holds the key, else from the unencrypted file. -> (sig, how)."""
     with open(keyfile + ".pub", encoding="utf-8") as f:
         pub = f.read().strip()
-    sig = agent_sign(pub, msg)
-    if sig:
-        return sig, "ssh-agent"
-    return ed25519_sign_pure(seed_from_ssh_private(keyfile), msg), "key file (pure Python)"
+    public = public_from_ssh(pub)
+    sig, how = agent_sign(pub, msg), "ssh-agent"
+    if not sig:
+        seed = seed_from_ssh_private(keyfile)
+        if ed25519_public(seed) != public:  # Mira, #63: a mismatched pair signs uselessly
+            raise ValueError(f"{keyfile} and {keyfile}.pub are not one key pair")
+        sig, how = ed25519_sign_pure(seed, msg), "key file (pure Python, not constant-time)"
+    if not ed25519_verify(public, msg, sig):
+        raise ValueError(f"the signature from {how} doesn't verify against {keyfile}.pub")
+    return sig, how
 
 
 # ---------------------------------------------------------------- Merkle tree (RFC 6962/9162)

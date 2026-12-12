@@ -341,7 +341,8 @@ def _save_checkpoint(note):
 def _fetch_checkpoint():
     """(commit, note) of the remote checkpoint ref, or (None, None)."""
     cfg = config()
-    r = _git(["fetch", "--quiet", "--no-tags", cfg["url"], f"+{CK_REF}:refs/baton/ck"])
+    r = _git(["fetch", "--quiet", "--no-tags", "--end-of-options", cfg["url"],
+              f"+{CK_REF}:refs/baton/ck"])
     if r.returncode:
         err = r.stderr.decode(errors="replace").lower()
         if "find remote ref" in err:
@@ -358,7 +359,7 @@ def _push_checkpoint(note, parent):
     tree = _git(["mktree"], stdin=f"100644 blob {blob}\t{CK_FILE}\n".encode()).stdout.decode().strip()
     commit = _git(["commit-tree", tree, "-m", "baton checkpoint"]
                   + (["-p", parent] if parent else [])).stdout.decode().strip()
-    r = _git(["push", "--quiet", cfg["url"], f"{commit}:{CK_REF}"])
+    r = _git(["push", "--quiet", "--end-of-options", cfg["url"], f"{commit}:{CK_REF}"])
     return r.returncode == 0
 
 
@@ -388,13 +389,45 @@ def cosigners(note, entries):
     text, sigs = c.split_note(note)
     org = c.parse_checkpoint(text)[0]
     keys, owner = member_keys(entries)
-    out = {}
-    for who, pub in keys.items():
+    out, credited = {}, set()
+    for who in sorted(keys):
+        pub = keys[who]
+        if pub in credited:  # Assay, #63: one key listed under two names is one witness
+            continue
         ts = c.verify_cosig(text, sigs, cosigner_name(who, org), pub)
         if ts is not None:
             out[who] = ts
+            credited.add(pub)
     logged = bool(owner and owner in keys and c.verify_log_sig(text, sigs, org, keys[owner]))
     return out, logged
+
+
+def verified_lines(note, entries):
+    """The signature lines of ``note`` that verify: the owner's log signature and member
+    cosignatures. Anything else is dropped rather than copied forward (Assay, #63)."""
+    import baton_crypto as c
+    text, sigs = c.split_note(note)
+    org = c.parse_checkpoint(text)[0]
+    keys, owner = member_keys(entries)
+    raw = note[len(text) + 1:].splitlines(keepends=True)
+    keep = []
+    for line, sig in zip(raw, sigs):
+        n = sig[0]
+        if n == org and owner in keys and c.verify_log_sig(text, [sig], org, keys[owner]):
+            keep.append(line)
+        elif n.startswith(org + "/") and n[len(org) + 1:] in keys and c.verify_cosig(
+                text, [sig], n, keys[n[len(org) + 1:]]) is not None:
+            keep.append(line)
+    return keep
+
+
+def signed_at_all(note, entries):
+    """Does ``note`` parse and carry at least one valid member or log signature?"""
+    try:
+        who, logged = cosigners(note, entries)
+    except ValueError:
+        return False
+    return bool(who) or logged
 
 
 def _witness_state_path(who):
@@ -435,20 +468,24 @@ def checkpoint(who, tries=20):
         lines = []
         if current:
             why = checkpoint_problem(current, entries)
-            if why:
-                raise baton.BatonError("the published checkpoint is wrong for this ledger: "
-                                       + why + ". Nothing was signed")
+            if why and not signed_at_all(current, entries):
+                # Assay, #63: junk nobody on this ledger signed must not jam --cosigned for
+                # everyone: record it and sign a fresh checkpoint in its place
+                baton.record_detection("checkpoint", who, size, rh.hex(),
+                                       "replaced an unsigned or unparseable checkpoint: " + why,
+                                       entries)
+                current = None
+            elif why:
+                raise baton.BatonError("the published checkpoint, signed by a member, is wrong "
+                                       "for this ledger: " + why + ". Nothing was signed")
+        if current:
             ctext, _ = c.split_note(current)
             if ctext == text:
-                lines = current[len(ctext) + 1:].splitlines(keepends=True)
-        pub = keys[who]
-        kp = baton.key_path(who)
-        if who == owner and not any(x.startswith(f"{c.DASH} {org} ") for x in lines):
-            sig, _ = c.sign_raw(kp, text.encode())
-            lines.insert(0, c.sig_line(org, c.key_id(org, 0x01, pub), sig))
-        name = cosigner_name(who, org)
-        if not any(x.startswith(f"{c.DASH} {name} ") for x in lines):
-            lines.append(c.cosign(text, name, pub, kp, int(time.time())))
+                lines = verified_lines(current, entries)
+        try:
+            lines = _sign_lines(c, who, owner, keys[who], org, text, lines)
+        except ValueError as x:
+            raise baton.BatonError(f"can't sign as {who}: {x}. Nothing was signed")
         if not lines:
             raise baton.BatonError("nothing to sign")
         note = text + "\n" + "".join(lines)
@@ -462,6 +499,18 @@ def checkpoint(who, tries=20):
         os.replace(wp + ".tmp", wp)
         return note
     raise baton.BatonError("the checkpoint kept moving; try again")
+
+
+def _sign_lines(c, who, owner, pub, org, text, lines):
+    lines = list(lines)
+    kp = baton.key_path(who)
+    if who == owner and not any(x.startswith(f"{c.DASH} {org} ") for x in lines):
+        sig, _ = c.sign_raw(kp, text.encode())
+        lines.insert(0, c.sig_line(org, c.key_id(org, 0x01, pub), sig))
+    name = cosigner_name(who, org)
+    if not any(x.startswith(f"{c.DASH} {name} ") for x in lines):
+        lines.append(c.cosign(text, name, pub, kp, int(time.time())))
+    return lines
 
 
 def sync_checkpoint():
