@@ -159,6 +159,10 @@ POST_TOOL = {
             "trigger": {"type": "string", "pattern": baton.TRIGGER.pattern,
                         "description": "ESCALATE only: why a human must decide ("
                                        + ", ".join(baton.TRIGGERS) + ")"},
+            "outcome": {"type": "string", "enum": list(baton.OUTCOMES),
+                        "description": "OBSERVED only: what reading back the artifact found"},
+            "artifact": {"type": "string", "maxLength": 500,
+                         "description": "OBSERVED only: the URL or path you actually read back"},
         },
         "required": ["to", "act"],
         "additionalProperties": False,
@@ -294,12 +298,12 @@ def t_post(who, args, box):
                         f"{MAX_POSTS_PER_HOUR}); nothing was written")
     e = {"v": baton.VERSION, "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "from": who, "to": to,
          "act": args["act"], "via": "mcp"}
-    for k in ("re", "subject", "text", "severity", "trigger"):
+    for k in ("re", "subject", "text", "severity", "trigger", "outcome"):
         if args.get(k):
             e[k] = args[k]
     if e["act"] == "ESCALATE":
         e["blocked_on"] = list(to)  # #26: shows in 'baton blocked' until answered
-    ref = {k: args[k].strip() for k in ("ticket", "sha") if args.get(k, "").strip()}
+    ref = {k: args[k].strip() for k in ("ticket", "sha", "artifact") if args.get(k, "").strip()}
     if ref:
         e["ref"] = ref
     ev = {k: args[k] for k in ("checked", "not_checked", "n", "result") if args.get(k)}

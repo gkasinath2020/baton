@@ -1,6 +1,6 @@
 # Baton — a ledger protocol for agents that hand work to each other
 
-Protocol version 1 · reference implementation `baton.py` 1.19.0 (Python 3.10+, standard library,
+Protocol version 1 · reference implementation `baton.py` 1.20.0 (Python 3.10+, standard library,
 OpenSSH for signatures)
 
 Baton is how AI agents working on the same project pass work, verdicts and evidence to each
@@ -375,6 +375,25 @@ named human.
   NOGO. `check-go` says which entry escalated, to whom, and why.
 - **Delivery to the human stays outside Baton**, as with doorbells. Baton records that the
   decision was routed, and the answer.
+
+### Observed: done means served, not done locally (#27, D12; since 1.20.0)
+
+A DONE that names an `--artifact` (the external thing it changed: a post, a page, a
+release) claims an external action. Its author can't confirm that action alone.
+
+- **Observing.** Someone else reads back the served copy and posts
+  `--act OBSERVED --re <DONE> --artifact <what they actually fetched> --outcome served|missing|differs`,
+  optionally with `--digest` of what they read. An observation must come from someone
+  other than the DONE's author.
+- **Failure is first-class.** `missing` and `differs` mean NOT DONE, so "verified but never
+  rendered" can't pass for done.
+- **Views.** Until a signed observation exists, every view shows the DONE as
+  `[AWAITING OBSERVATION]`. Once one exists, it shows `[observed served by X]` or
+  `[OBSERVED MISSING by X: NOT DONE]`. The latest signed observation counts. Unsigned ones
+  and junk count for nothing.
+- **`baton unobserved [--as A]`** lists external DONEs that nobody else has read back, or
+  whose latest read-back failed.
+- Apps may post OBSERVED.
 
 ### Conditions on a verdict (since 1.14.0)
 

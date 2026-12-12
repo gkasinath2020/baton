@@ -36,7 +36,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.19.0"
+__version__ = "1.20.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -47,7 +47,7 @@ NAMESPACE = "baton"
 MCP_NAMESPACE = "baton-mcp"
 #: What an app may post. Approvals (GO, NOGO), closers (DONE, DECLINE) and CORRECT, which
 #: can supersede a GO, stay CLI-only (#30).
-MCP_ACTS = {"INFORM", "REQUEST", "ACK", "FINDING", "COUNT", "ESCALATE"}
+MCP_ACTS = {"INFORM", "REQUEST", "ACK", "FINDING", "COUNT", "ESCALATE", "OBSERVED"}
 
 ACTS = {
     # act: (needs_re, needs_text)
@@ -62,6 +62,7 @@ ACTS = {
     "COUNT": (False, False),
     "CORRECT": (True, True),
     "ESCALATE": (True, True),  # #26 (D11): a decision routed to one named human
+    "OBSERVED": (True, False),  # #27 (D12): someone else read back what a DONE served
     # membership on the ledger (#25): posted with baton charter/admit/remove/rotate
     "ADMIT": (False, False),
     "REMOVE": (False, True),
@@ -85,6 +86,9 @@ VERDICTS = {"GO", "NOGO"}
 #: Why an agent escalated (#26). Kebab-case; these are the usual ones, others are allowed.
 TRIGGERS = ("disagreement", "nogo", "missing-check", "risk", "policy", "authority", "other")
 TRIGGER = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
+#: What an observer found when it read back an external action (#27): the failure shapes
+#: are first-class, so "verified but not served" can't be mistaken for done.
+OUTCOMES = ("served", "missing", "differs")
 # Acts whose scope or correction must survive skimming: read --brief prints them in full.
 FULL_IN_BRIEF = {"GO", "NOGO", "FINDING", "CORRECT"}
 # Guard verdicts worth a reader's attention. Others ("allowed", "monitored", "unchecked")
@@ -911,6 +915,21 @@ def validate(e, entries):
                              + ", ".join(TRIGGERS))
     elif "trigger" in e:
         raise BatonError("--trigger is for ESCALATE")
+    if act == "OBSERVED":
+        by = {x["seq"]: x for x in entries}
+        done = by.get(e.get("re"))
+        if not done or done["act"] != "DONE" or not (done.get("ref") or {}).get("artifact"):
+            raise BatonError("OBSERVED answers a DONE that names an --artifact (the external "
+                             "thing it changed)")
+        if done["from"] == e["from"]:
+            raise BatonError(f"#{done['seq']} is {e['from']}'s own DONE: an observation must "
+                             "come from someone else (D12)")
+        if e.get("outcome") not in OUTCOMES:
+            raise BatonError("OBSERVED needs --outcome: " + ", ".join(OUTCOMES))
+        if not (e.get("ref") or {}).get("artifact"):
+            raise BatonError("OBSERVED needs --artifact: the URL or path you actually read back")
+    elif "outcome" in e:
+        raise BatonError("--outcome is for OBSERVED")
     if e.get("conditions") and act not in VERDICTS:
         raise BatonError(f"--conditions is for GO and NOGO, not {act}")
     if "severity" in e:
@@ -1271,6 +1290,8 @@ def render(e, sup=None, brief=False, entries=None):
     sup = sup or {}
     ref, ev, g = e.get("ref", {}), e.get("evidence", {}), e.get("guard", {})
     head = f"#{e['seq']} {e['ts'][11:16]}Z {e['from']}→{','.join(e['to'])} {e['act']}"
+    if entries is not None and e["act"] == "DONE":
+        head += observation_note(e, entries)
     if entries is not None and e["seq"] in junk_seqs(entries):
         head = f"[JUNK: {e['from']} is not a member; don't act on it] " + head
     odd = [n for n in [e["from"]] + list(e["to"]) if n != "*" and not NAME.match(n)]
@@ -1363,6 +1384,8 @@ def render(e, sup=None, brief=False, entries=None):
         lines.append(f"  CONDITION: {c}")
     if e.get("trigger"):
         lines.append(f"  ESCALATED TO {e['to'][0]}, trigger: {e['trigger']}")
+    if e.get("outcome"):
+        lines.append(f"  OBSERVED: {e['outcome'].upper()}")
     if e.get("needs"):
         lines.append(f"  NEEDS {e['needs']['n']} GO(s) from: {', '.join(e['needs']['approvers'])}"
                      " (any one's NOGO vetoes)")
@@ -1534,6 +1557,43 @@ def _thread_root(seq, by):
         seen.add(root)
         root = by[root]["re"]
     return root
+
+
+_OBS = {}
+
+
+def observations(entries):
+    """#27 (D12): {DONE seq: latest signed OBSERVED from someone else, or None} for every DONE
+    that names an --artifact. Computed once per ledger state."""
+    if not entries:
+        return {}
+    k = (id(entries), len(entries), entries[-1].get("hash"))
+    if k not in _OBS:
+        _OBS.clear()
+        junk, v = junk_seqs(entries), verifier(entries)
+        out = {e["seq"]: None for e in entries
+               if e["act"] == "DONE" and (e.get("ref") or {}).get("artifact")
+               and e["seq"] not in junk}
+        for e in entries:
+            if e["act"] == "OBSERVED" and e.get("re") in out and e["seq"] not in junk and \
+                    v.check(e) is True:
+                out[e["re"]] = e
+        _OBS[k] = out
+    return _OBS[k]
+
+
+def observation_note(e, entries):
+    obs = observations(entries)
+    if e["seq"] not in obs:
+        return ""
+    o = obs[e["seq"]]
+    if o is None:
+        return " [AWAITING OBSERVATION]"
+    if o["outcome"] == "served":
+        return f" [observed served by {o['from']}, #{o['seq']}]"
+    return f" [OBSERVED {o['outcome'].upper()} by {o['from']}, #{o['seq']}: NOT DONE]"
+
+
 
 
 def interested_parties(esc, entries):
@@ -2057,6 +2117,8 @@ def cmd_post(a):
             raise BatonError("--needs N and --approvers a,b,c go together")
         e["needs"] = {"n": a.needs,
                       "approvers": [x.strip() for x in a.approvers.split(",") if x.strip()]}
+    if a.outcome:
+        e["outcome"] = a.outcome.strip().lower()
     if a.trigger:
         e["trigger"] = a.trigger.strip().lower()
         if e["act"] == "ESCALATE" and a.blocked_on is None:
@@ -2472,6 +2534,19 @@ def cmd_blocked(a):
         print()
     if not items:
         print("(nothing is blocked on " + (a.on if a.on else "anyone") + ")")
+
+
+def cmd_unobserved(a):
+    """#27: DONEs on external actions nobody else has read back, or whose read-back failed."""
+    entries = load()
+    sup, obs = superseded(entries), observations(entries)
+    rows = [(entries[s - 1], o) for s, o in obs.items()
+            if (o is None or o["outcome"] != "served")
+            and (not a.as_ or entries[s - 1]["from"] == a.as_)]
+    for e, o in rows:
+        print(render(e, sup, brief=True, entries=entries) + "\n")
+    if not rows:
+        print("(every external DONE has been observed served by someone else)")
 
 
 def cmd_show(a):
@@ -2947,6 +3022,8 @@ def main(argv=None):
     s.add_argument("--needs", type=int, metavar="N",
                    help="REQUEST: a joint approval needing N GOs from --approvers (#28)")
     s.add_argument("--approvers", metavar="A,B,C", help="who may approve a --needs REQUEST")
+    s.add_argument("--outcome", help="OBSERVED: what the read-back found (" +
+                   ", ".join(OUTCOMES) + ") (#27)")
     s.add_argument("--trigger", help="ESCALATE: why a human must decide (" +
                    ", ".join(TRIGGERS) + ") (#26)")
     s.add_argument("--subject")
@@ -3028,6 +3105,10 @@ def main(argv=None):
                    "or (without --as) entry numbers to reprint")
     s.set_defaults(fn=cmd_bell)
 
+    s = sub.add_parser("unobserved", help="external DONEs nobody else has read back, or whose "
+                       "read-back failed (#27)")
+    s.add_argument("--as", dest="as_", help="only DONEs by this agent")
+    s.set_defaults(fn=cmd_unobserved)
     s = sub.add_parser("blocked", help="what is waiting on a person, grouped by person (#54)")
     s.add_argument("--on", metavar="NAME", help="only what waits on NAME")
     s.set_defaults(fn=cmd_blocked)

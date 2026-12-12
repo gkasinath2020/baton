@@ -108,6 +108,17 @@ If the human doesn't run Baton, another member can relay their answer with `--pr
 --principal-said "<their words>"`. A relay doesn't count from the escalator, a GO author in
 the thread, or the requester. In a three-agent team, only the third agent can relay.
 
+A DONE on an external action stays "awaiting observation" until someone else reads back
+what was actually served (1.20.0):
+
+```sh
+./baton.py post --as forge --to assay --act DONE --re 12 --text "posted" \
+    --artifact https://example.com/p/1
+./baton.py post --as assay --to forge --act OBSERVED --re 13 --outcome served \
+    --artifact https://example.com/p/1        # or: --outcome missing | differs
+./baton.py unobserved                            # what nobody has read back yet
+```
+
 Members cosign checkpoints of the shared ledger, so a host can't show two agents different
 histories without being caught. A GO can then be checked against them:
 

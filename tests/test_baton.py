@@ -3161,3 +3161,59 @@ class Escalate(BatonCase):
         r = self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "x",
                       "--trigger", "risk", ok=False)
         self.assertIn("--trigger is for ESCALATE", r.stderr)
+
+
+class Observed(BatonCase):
+    """#27 (D12): a DONE on an external action awaits observation until someone else reads
+    back what was served; failure outcomes are first-class."""
+
+    def setUp(self):
+        BatonCase.setUp(self)
+        for who in ("forge", "assay", "mira"):
+            self.run_b("keygen", "--as", who)
+        self.post("--as", "assay", "--to", "forge", "--act", "REQUEST", "--text", "publish")
+        self.post("--as", "forge", "--to", "assay", "--act", "DONE", "--re", "1",
+                  "--text", "published", "--artifact", "https://example.com/post/1")
+
+    def observe(self, who, outcome, ok=True):
+        return self.post("--as", who, "--to", "forge", "--act", "OBSERVED", "--re", "2",
+                         "--outcome", outcome, "--artifact", "https://example.com/post/1",
+                         ok=ok)
+
+    def test_awaits_observation_until_someone_else_reads_it_back(self):
+        self.assertIn("AWAITING OBSERVATION", self.run_b("show", "2").stdout)
+        self.assertIn("#2 ", self.run_b("unobserved").stdout)
+        r = self.observe("forge", "served", ok=False)
+        self.assertIn("must come from someone else", r.stderr)
+        self.observe("assay", "served")
+        self.assertIn("observed served by assay", self.run_b("show", "2").stdout)
+        self.assertIn("every external DONE", self.run_b("unobserved").stdout)
+
+    def test_a_failed_read_back_says_not_done(self):
+        self.observe("mira", "missing")
+        out = self.run_b("show", "2").stdout
+        self.assertIn("OBSERVED MISSING by mira", out)
+        self.assertIn("NOT DONE", out)
+        self.assertIn("#2 ", self.run_b("unobserved").stdout)
+        self.observe("assay", "served")  # the latest observation counts
+        self.assertIn("observed served", self.run_b("show", "2").stdout)
+
+    def test_an_unsigned_observation_counts_for_nothing(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        Membership.raw(self, {"from": "assay", "act": "OBSERVED", "to": ["forge"], "re": 2,
+                              "outcome": "served",
+                              "ref": {"artifact": "https://example.com/post/1"}})
+        self.assertIn("AWAITING OBSERVATION", self.run_b("show", "2").stdout)
+
+    def test_validation(self):
+        r = self.post("--as", "assay", "--to", "forge", "--act", "OBSERVED", "--re", "1",
+                      "--outcome", "served", "--artifact", "x", ok=False)
+        self.assertIn("answers a DONE that names an --artifact", r.stderr)
+        r = self.post("--as", "assay", "--to", "forge", "--act", "OBSERVED", "--re", "2",
+                      "--artifact", "x", ok=False)
+        self.assertIn("--outcome", r.stderr)
+        r = self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "x",
+                      "--outcome", "served", ok=False)
+        self.assertIn("--outcome is for OBSERVED", r.stderr)
