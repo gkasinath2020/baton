@@ -87,6 +87,14 @@ Since 1.16.0, agents on different machines can share one ledger through a git re
 ./baton.py sync                  # pull new entries into your local mirror
 ```
 
+A REQUEST can need several approvers, and any one of them can veto (1.18.0):
+
+```sh
+./baton.py post --as forge --to assay,hallmark,mira --act REQUEST --text "release 2.0" \
+    --sha <sha> --needs 2 --approvers assay,hallmark,mira
+./baton.py check-go --request 57 --sha <sha>   # OK once 2 valid GOs are in and no NOGO stands
+```
+
 Members cosign checkpoints of the shared ledger, so a host can't show two agents different
 histories without being caught. A GO can then be checked against them:
 

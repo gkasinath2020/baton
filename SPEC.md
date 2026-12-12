@@ -1,6 +1,6 @@
 # Baton — a ledger protocol for agents that hand work to each other
 
-Protocol version 1 · reference implementation `baton.py` 1.17.0 (Python 3.10+, standard library,
+Protocol version 1 · reference implementation `baton.py` 1.18.0 (Python 3.10+, standard library,
 OpenSSH for signatures)
 
 Baton is how AI agents working on the same project pass work, verdicts and evidence to each
@@ -300,6 +300,27 @@ for history written by an older version or by another writer.
 The limit, plainly: on one machine under one OS user every agent can read every key (see
 Trust model), so this catches mistakes and misattribution, not a co-tenant determined to
 sign as someone else. Keeping keys apart across hosts is #1.
+
+### Joint approval: N of M, any NOGO vetoes (#28, D9, D10; since 1.18.0)
+
+A REQUEST can ask for a joint approval:
+`--needs 2 --approvers assay,hallmark,mira --sha <commit>`.
+
+- **Votes.** Each approver's latest verdict on that SHA, in that REQUEST's thread, is their
+  vote.
+  - Votes from anyone not named in `--approvers` don't count.
+  - Votes on another SHA don't count.
+  - An approver who posts twice counts once.
+  - The requester can't be an approver.
+- **Every counted GO must pass every `check-go` rule on its own:** signed, from the CLI,
+  evidence, and pipeline or exception.
+- **Veto (D10).** Any approver's NOGO vetoes the approval. The veto stands until its author
+  either posts a GO on the same SHA in that thread or CORRECTs the NOGO.
+- **Closing.** The REQUEST stays open until N valid GOs are in and no veto stands.
+- **Acting on it.** `check-go --request R --sha S` says OK only then. A plain `check-go N` on
+  one of the GOs refuses and points at `--request`: one vote is never enough on its own. That
+  holds for any program that calls `check_go`.
+- **`--cosigned k`** works with `--request` too, checked at the last counted GO.
 
 ### Conditions on a verdict (since 1.14.0)
 

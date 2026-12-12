@@ -36,7 +36,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.17.0"
+__version__ = "1.18.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -886,6 +886,19 @@ def validate(e, entries):
     for n in e.get("blocked_on", []):
         if not NAME.match(n):
             raise BatonError(f"--blocked-on {n!r}: give lowercase names (or - to clear)")
+    nd = e.get("needs")
+    if nd is not None:
+        if act != "REQUEST":
+            raise BatonError(f"--needs is for a REQUEST, not {act}")
+        apr = nd.get("approvers") or []
+        if not apr or len(set(apr)) != len(apr) or not all(NAME.match(x) for x in apr):
+            raise BatonError("--approvers: distinct lowercase names, comma-separated")
+        if not isinstance(nd.get("n"), int) or not 1 <= nd["n"] <= len(apr):
+            raise BatonError(f"--needs must be 1..{len(apr)} (the number of --approvers)")
+        if e["from"] in apr:
+            raise BatonError("the requester can't be one of its own approvers")
+        if not SHA40.match((e.get("ref") or {}).get("sha", "")):
+            raise BatonError("a joint approval binds to an exact commit: give --sha")
     if e.get("conditions") and act not in VERDICTS:
         raise BatonError(f"--conditions is for GO and NOGO, not {act}")
     if "severity" in e:
@@ -1336,6 +1349,9 @@ def render(e, sup=None, brief=False, entries=None):
         lines.append(f"  test: {c}")
     for c in e.get("conditions", []):
         lines.append(f"  CONDITION: {c}")
+    if e.get("needs"):
+        lines.append(f"  NEEDS {e['needs']['n']} GO(s) from: {', '.join(e['needs']['approvers'])}"
+                     " (any one's NOGO vetoes)")
     if ev.get("n") or ev.get("result"):
         lines.append(f"  n={ev.get('n', '-')} result: {ev.get('result', '-')}")
     if flagged(g):
@@ -1383,14 +1399,83 @@ def _closed_by(entries, poster_ok):
     for e in entries:
         if not e.get("re") or e["act"] not in CLOSERS | VERDICTS or not poster_ok(e):
             continue
-        seen, s = set(), e["re"]
-        while s in by and s not in seen:
-            seen.add(s)
-            if by[s]["act"] == "REQUEST":
-                closed.add(s)
-                break
-            s = by[s].get("re")
+        s = nearest_request(e, by)
+        if s is None:
+            continue
+        if by[s].get("needs") and e["act"] in VERDICTS:
+            continue  # D9: a joint approval closes when enough approvers agree, below
+        closed.add(s)
+    for r in entries:
+        if r["act"] == "REQUEST" and r.get("needs") and r["seq"] not in closed:
+            gos, vetoes = joint_verdicts(r, r["ref"]["sha"], entries)
+            if not vetoes and len(gos) >= r["needs"]["n"]:
+                closed.add(r["seq"])
     return closed
+
+
+def nearest_request(e, by):
+    """The REQUEST ``e`` answers: the nearest one up its reply chain, or None."""
+    seen, s = set(), e.get("re")
+    while s in by and s not in seen:
+        seen.add(s)
+        if by[s]["act"] == "REQUEST":
+            return s
+        s = by[s].get("re")
+    return None
+
+
+def joint_verdicts(req, sha, entries):
+    """D9/D10: each approver's latest verdict on ``sha`` in REQUEST ``req``'s thread ->
+    ({approver: GO entry}, {approver: NOGO entry still standing}). A NOGO stands until
+    its author posts a GO on the same SHA there, or CORRECTs it."""
+    by = {e["seq"]: e for e in entries}
+    approvers = set(req["needs"]["approvers"])
+    sup = superseded(entries)
+    gos, vetoes = {}, {}
+    for e in entries:
+        if e["seq"] <= req["seq"] or e["act"] not in VERDICTS or e["from"] not in approvers:
+            continue
+        if (e.get("ref") or {}).get("sha") != sha or nearest_request(e, by) != req["seq"]:
+            continue
+        if e["act"] == "GO":
+            gos[e["from"]] = e
+            vetoes.pop(e["from"], None)
+        else:
+            vetoes[e["from"]] = e
+            gos.pop(e["from"], None)
+    vetoes = {k: v for k, v in vetoes.items() if v["seq"] not in sup}
+    return gos, vetoes
+
+
+def check_joint(rseq, sha, entries, remote_head=None):
+    """Why REQUEST #rseq's joint approval must NOT be acted on for ``sha``, or None, plus the
+    GOs that carry it. Every GO counted must pass every check_go rule on its own (D9)."""
+    by = {e["seq"]: e for e in entries}
+    req = by.get(rseq)
+    if not req or req["act"] != "REQUEST" or not req.get("needs"):
+        return f"#{rseq} is not a REQUEST with --needs", []
+    if req["ref"]["sha"] != sha:
+        return f"#{rseq} asks for approval of {req['ref']['sha']}, not {sha}", []
+    gos, vetoes = joint_verdicts(req, sha, entries)
+    if vetoes:
+        return ("vetoed: " + "; ".join(f"NOGO #{v['seq']} from {k} stands (until {k} posts a "
+                                       f"GO on {sha[:12]} in this thread or CORRECTs it)"
+                                       for k, v in sorted(vetoes.items())), [])
+    good, why = [], []
+    for k, g in sorted(gos.items()):
+        w = check_go(g["seq"], sha, entries, signer=k, remote_head=remote_head, as_vote=True)
+        if w:
+            why.append(f"#{g['seq']} from {k} doesn't count: {w}")
+        else:
+            good.append(g)
+    n = req["needs"]["n"]
+    if len(good) < n:
+        missing = sorted(set(req["needs"]["approvers"]) - {g["from"] for g in good})
+        return (f"#{rseq} needs {n} GOs from {', '.join(req['needs']['approvers'])}; has "
+                f"{len(good)} valid" + (f" ({', '.join(g['from'] for g in good)})" if good else "")
+                + f"; waiting on {', '.join(missing)}"
+                + ("".join("\n  " + w for w in why)), good)
+    return None, good
 
 
 def severity_of(req, entries):
@@ -1771,6 +1856,11 @@ def cmd_post(a):
     conds = [c.strip() for c in a.conditions or [] if c.strip()]
     if conds:
         e["conditions"] = conds
+    if a.needs or a.approvers:
+        if not (a.needs and a.approvers):
+            raise BatonError("--needs N and --approvers a,b,c go together")
+        e["needs"] = {"n": a.needs,
+                      "approvers": [x.strip() for x in a.approvers.split(",") if x.strip()]}
     if a.subject:
         e["subject"] = a.subject
     if text:
@@ -2278,7 +2368,21 @@ def cmd_verify(a):
         sys.exit(1)
 
 
-def check_go(seq, sha, entries, signer=None, remote_head=None):
+def check_go(seq, sha, entries, signer=None, remote_head=None, as_vote=False):
+    """Why GO #seq must NOT be acted on for ``sha``, or None. A GO that answers a joint
+    approval (--needs) is only a vote: alone it is never enough, unless ``as_vote``."""
+    why = _check_go(seq, sha, entries, signer, remote_head)
+    if why or as_vote:
+        return why
+    by = {e["seq"]: e for e in entries}
+    r = nearest_request(by[seq], by)
+    if r is not None and by[r].get("needs"):
+        return (f"#{seq} is one vote in REQUEST #{r}'s joint approval (needs "
+                f"{by[r]['needs']['n']}): check 'baton check-go --request {r} --sha {sha}'")
+    return None
+
+
+def _check_go(seq, sha, entries, signer=None, remote_head=None):
     """Why GO #seq must NOT be acted on for ``sha``, or None if it may (#30, consumers).
 
     Act on a GO only if it is a GO, posted from the CLI (no ``via``), validly signed in the
@@ -2514,11 +2618,31 @@ def cmd_checkpoint(a):
         sys.exit(1)
 
 
+def cmd_check_joint(a, entries):
+    why, good = check_joint(a.request, a.sha, entries, remote_head=a.remote_head)
+    if not why and a.cosigned:
+        why = cosign_problem(max(g["seq"] for g in good), entries, a.cosigned)
+    if why:
+        print(f"DO NOT ACT: {why}")
+        sys.exit(1)
+    print(f"OK: REQUEST #{a.request} has {len(good)} valid GOs on {a.sha} from distinct "
+          f"approvers: " + ", ".join(f"#{g['seq']} {g['from']}" for g in good))
+    for g in good:
+        for w in relayed_authority(g, entries):
+            print(f"WARNING: {w}")
+        for c in g.get("conditions", []):
+            print(f"CONDITION from {g['from']}: {c}")
+
+
 def cmd_check_go(a):
     if a.remote_head and not SHA40.match(a.remote_head):
         raise BatonError("--remote-head must be a full 40-hex SHA "
                          "(git ls-remote <remote> <branch>)")
     entries = load()
+    if (a.seq is None) == (a.request is None):
+        raise BatonError("give a GO's number, or --request N for a joint approval")
+    if a.request is not None:
+        return cmd_check_joint(a, entries)
     why = check_go(a.seq, a.sha, entries, signer=a.signer, remote_head=a.remote_head)
     if not why and a.cosigned:
         why = cosign_problem(a.seq, entries, a.cosigned)
@@ -2604,6 +2728,9 @@ def main(argv=None):
     s.add_argument("--to", required=True, help="comma list of agents, or *")
     s.add_argument("--act", required=True, help=", ".join(ACTS))
     s.add_argument("--re", type=int)
+    s.add_argument("--needs", type=int, metavar="N",
+                   help="REQUEST: a joint approval needing N GOs from --approvers (#28)")
+    s.add_argument("--approvers", metavar="A,B,C", help="who may approve a --needs REQUEST")
     s.add_argument("--subject")
     s.add_argument("--severity", metavar="P0..P3",
                    help="FINDING or REQUEST: P0 (worst) to P3; open/waiting list by it (#55)")
@@ -2697,7 +2824,9 @@ def main(argv=None):
     s.set_defaults(fn=cmd_tail)
     s = sub.add_parser("check-go", help="exit 0 only if GO #N may be acted on for --sha "
                        "(signed CLI GO, exact SHA, not self-approved, not corrected)")
-    s.add_argument("seq", type=int)
+    s.add_argument("seq", type=int, nargs="?")
+    s.add_argument("--request", type=int, metavar="N",
+                   help="instead of one GO: REQUEST #N's joint approval (--needs) (#28)")
     s.add_argument("--sha", required=True)
     s.add_argument("--from", dest="signer", help="the agent whose GO you expect")
     s.add_argument("--remote-head", dest="remote_head", metavar="SHA",
