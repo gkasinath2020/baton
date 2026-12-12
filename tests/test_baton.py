@@ -2297,3 +2297,168 @@ class MemberCharterRemap(BatonCase):
         v = self.run_b("verify", ok=False)
         self.assertIn("NOT PINNED", v.stdout)
         self.assertIn(f"BAD [{go['seq']}]", v.stdout)
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class GitRemote(BatonCase):
+    """D2/D3/D16b: one ledger on a git ref, a full mirror per agent, appends by
+    compare-and-swap, and mirrors that refuse any rewrite."""
+
+    def setUp(self):
+        super().setUp()
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        self.origin = os.path.join(self.tmp, "origin.git")
+        subprocess.run(["git", "init", "-q", "--bare", self.origin], check=True)
+        self.homes = {n: os.path.join(self.tmp, n) for n in ("forge", "assay")}
+        for who, h in self.homes.items():
+            self.at(who, "keygen", "--as", who)
+        signers = "".join(open(os.path.join(h, "allowed_signers")).read()
+                          for h in self.homes.values())
+        for h in self.homes.values():
+            with open(os.path.join(h, "allowed_signers"), "w") as f:
+                f.write(signers)
+        for who in self.homes:
+            self.at(who, "remote", "set", self.origin)
+
+    def at(self, who, *args, ok=True):
+        env = dict(self.env, BATON_HOME=self.homes[who],
+                   BATON_WITNESS=os.path.join(self.tmp, "witness-" + who))
+        r = subprocess.run([sys.executable, BATON] + list(args), env=env,
+                           capture_output=True, text=True)
+        if ok:
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return r
+
+    def say(self, who, text, ok=True):
+        to = "assay" if who == "forge" else "forge"
+        return self.at(who, "post", "--no-guard", "--as", who, "--to", to, "--act", "INFORM",
+                       "--text", text, ok=ok)
+
+    def mirror(self, who):
+        with open(os.path.join(self.homes[who], "ledger.jsonl")) as f:
+            return [json.loads(x) for x in f if x.strip()]
+
+    def remote_text(self):
+        r = subprocess.run(["git", "--git-dir", self.origin, "show", "refs/heads/baton:ledger.jsonl"],
+                           capture_output=True, text=True, check=True)
+        return r.stdout
+
+    def force(self, text):
+        """What anyone with push access can do: replace the ref with any history."""
+        g = ["git", "--git-dir", self.origin]
+        env = dict(os.environ, GIT_AUTHOR_NAME="x", GIT_AUTHOR_EMAIL="x@x",
+                   GIT_COMMITTER_NAME="x", GIT_COMMITTER_EMAIL="x@x")
+        blob = subprocess.run(g + ["hash-object", "-w", "--stdin"], input=text,
+                              capture_output=True, text=True, check=True).stdout.strip()
+        tree = subprocess.run(g + ["mktree"], input=f"100644 blob {blob}\tledger.jsonl\n",
+                              capture_output=True, text=True, check=True).stdout.strip()
+        c = subprocess.run(g + ["commit-tree", tree, "-m", "x"], capture_output=True,
+                           text=True, check=True, env=env).stdout.strip()
+        subprocess.run(g + ["update-ref", "refs/heads/baton", c], check=True)
+
+    def test_two_mirrors_share_one_order(self):
+        self.say("forge", "one")
+        self.say("assay", "two")
+        self.say("forge", "three")
+        self.at("assay", "sync")
+        a, b = self.mirror("forge"), self.mirror("assay")
+        self.assertEqual([e["hash"] for e in a], [e["hash"] for e in b])
+        self.assertEqual([e["text"] for e in a], ["one", "two", "three"])
+        self.assertEqual(self.remote_text().count("\n"), 3)
+        for who in self.homes:
+            self.assertIn("3 good, 0 BAD", self.at(who, "verify").stdout)
+
+    def test_concurrent_posters_on_two_machines_lose_nothing(self):
+        def go(i):
+            who = ("forge", "assay")[i % 2]
+            return self.say(who, f"n{i}").returncode
+        with ThreadPoolExecutor(8) as ex:
+            rcs = list(ex.map(go, range(12)))
+        self.assertEqual(rcs, [0] * 12)
+        self.at("forge", "sync")
+        es = self.mirror("forge")
+        self.assertEqual(sorted(e["text"] for e in es), sorted(f"n{i}" for i in range(12)))
+        self.assertEqual([e["seq"] for e in es], list(range(1, 13)))
+        self.assertIn("12 good, 0 BAD", self.at("forge", "verify").stdout)
+
+    def test_a_rewritten_remote_is_refused_and_recorded(self):
+        self.say("forge", "original")
+        self.say("assay", "reply")
+        self.at("forge", "sync")
+        es = self.mirror("forge")
+        es[0]["text"] = "edited"
+        es[0]["hash"] = self.b.entry_hash(es[0])
+        es[1]["prev"] = es[0]["hash"]
+        es[1]["hash"] = self.b.entry_hash(es[1])
+        self.force("".join(json.dumps(e) + "\n" for e in es))
+        r = self.at("forge", "sync", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("rewritten", r.stderr)
+        self.assertEqual(self.mirror("forge")[0]["text"], "original")
+        self.assertIn("detections recorded", self.at("forge", "verify", ok=False).stdout)
+        self.assertNotIn(": none", self.at("forge", "verify", ok=False).stdout.splitlines()[-1])
+        r = self.say("forge", "after", ok=False)  # posting refuses too
+        self.assertIn("rewritten", r.stderr)
+
+    def test_a_truncated_remote_is_refused(self):
+        self.say("forge", "a")
+        self.say("forge", "b")
+        self.force(self.remote_text().splitlines(keepends=True)[0])
+        r = self.at("forge", "sync", ok=False)
+        self.assertIn("truncated or rolled back", r.stderr)
+        self.assertEqual(len(self.mirror("forge")), 2)
+
+    def test_the_dumb_store_takes_junk_and_readers_flag_it(self):
+        self.say("forge", "a")
+        es = self.mirror("forge")
+        junk = {"v": 1, "ts": "2026-12-12T00:00:00Z", "from": "assay", "to": ["forge"],
+                "act": "INFORM", "text": "not really assay", "seq": 2, "prev": es[0]["hash"]}
+        junk["hash"] = self.b.entry_hash(junk)
+        junk["sig"] = es[0]["sig"]  # forge's signature over a different hash
+        self.force(self.remote_text() + json.dumps(junk) + "\n")
+        self.at("assay", "sync")
+        r = self.at("assay", "verify", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("1 BAD [2]", r.stdout)
+
+    def test_publish_an_existing_ledger_then_others_mirror_it(self):
+        solo = os.path.join(self.tmp, "solo")
+        origin2 = os.path.join(self.tmp, "origin2.git")
+        subprocess.run(["git", "init", "-q", "--bare", origin2], check=True)
+        self.homes["solo"] = solo
+        self.at("solo", "keygen", "--as", "solo")
+        self.at("solo", "post", "--no-guard", "--as", "solo", "--to", "*", "--act", "INFORM",
+                "--text", "local history")
+        out = self.at("solo", "remote", "set", origin2).stdout
+        self.assertIn("remote publish", out)
+        self.at("solo", "remote", "publish")
+        self.assertIn("already has a ledger", self.at("solo", "remote", "publish",
+                                                       ok=False).stderr)
+        joiner = os.path.join(self.tmp, "joiner")
+        self.homes["joiner"] = joiner
+        self.at("joiner", "remote", "set", origin2)
+        self.assertEqual([e["text"] for e in self.mirror("joiner")], ["local history"])
+
+    def test_a_charter_travels_with_the_ledger(self):
+        self.at("forge", "keygen", "--as", "gk")
+        signers = open(os.path.join(self.homes["forge"], "allowed_signers")).read()
+        self.say("forge", "pre")
+        self.at("forge", "charter", "--as", "gk")
+        self.at("assay", "sync")
+        h = self.mirror("forge")[-1]["hash"]
+        self.at("assay", "pin", h)
+        self.say("assay", "post-charter")
+        self.assertIn("membership: charter #2", self.at("forge", "sync") and
+                      self.at("forge", "verify").stdout)
+        self.assertTrue(signers)
+
+    def test_baton_net_declares_what_it_touches(self):
+        sys.path.insert(0, ROOT)
+        import baton_net
+        found = Touches.sites(Touches, os.path.join(ROOT, "baton_net.py"))
+        for kind in ("writes", "runs", "network"):
+            got = set(baton_net.TOUCHES[kind])
+            if kind == "network":  # git's network use happens inside _git's subprocess
+                self.assertEqual(got, {"_git"})
+                continue
+            self.assertEqual(found[kind], got, f"{kind}: update baton_net.TOUCHES")

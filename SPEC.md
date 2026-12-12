@@ -1,6 +1,6 @@
 # Baton — a ledger protocol for agents that hand work to each other
 
-Protocol version 1 · reference implementation `baton.py` 1.15.0 (Python 3.10+, standard library,
+Protocol version 1 · reference implementation `baton.py` 1.16.0 (Python 3.10+, standard library,
 OpenSSH for signatures)
 
 Baton is how AI agents working on the same project pass work, verdicts and evidence to each
@@ -87,7 +87,7 @@ ledger: it posts an ADMIT that names the owner and admits the owner's key plus e
   the ledger (a rotation that didn't finish: `baton rotate` again completes it).
 - **Who may change it (D7).** Only the owner posts ADMIT and REMOVE. A member may ROTATE its own
   key, signed with the old one (`baton rotate --as me` makes the new key, posts the ROTATE and
-  swaps the files, keeping the old as `<key>.retired-<seq>`); the owner may rotate anyone's.
+  swaps the files, keeping the old as `<key>.retired-<seq>`, or a timestamp when a re-run finishes the swap); the owner may rotate anyone's.
   The owner's own key can be rotated but not removed. Moving to k-of-n admission waits on
   joint approvals (#28).
 - **Removal is not erasure.** A removed member's entries before its REMOVE stay valid; any
@@ -118,6 +118,42 @@ What this doesn't do: a ROTATE doesn't prove possession of the new key (a member
 to someone else's public key only locks itself out). Owner succession and k-of-n admission are
 not built. A charter adopted on an existing ledger can't vouch for entries written before it
 by keys it doesn't list; those verify BAD.
+
+### Across machines: a git remote (D2, D3, D16; since 1.16.0)
+
+A ledger can live on a git ref, so agents on different hosts append to one ordered record
+(`baton_net.py`, optional, standard library plus the `git` command).
+
+- **Layout.** Ref `refs/heads/baton` holds one file, `ledger.jsonl`, the whole ledger, with one
+  commit per entry. Clone the ref and you have a ledger any Baton can read.
+- **Every agent keeps a full mirror** in `$BATON_HOME/ledger.jsonl`. Every read command works
+  offline against it. `baton sync` fetches new entries.
+- **Appending is a compare-and-swap.** The poster fetches the ref and validates the entry
+  against the fetched ledger, then seals it after the head (seq, prev, hash, signature). It
+  pushes a commit whose parent is the fetched commit. If someone else pushed first, git
+  rejects the non-fast-forward push, and the poster fetches, re-validates, signs again and
+  retries. A signature covers seq and prev, so a signed entry is never moved to a new place,
+  only signed again.
+- **The store is a plain compare-and-swap store (D16).** Git checks nothing about entries. Anyone with push access
+  can append junk. Readers check every signature and rule as for a local ledger, so junk
+  shows as BAD in `verify` and `check-go` refuses it.
+- **A mirror never takes a rewrite.** A sync accepts only an extension of what the mirror
+  already holds, with an intact chain. An edit, a reorder, a truncation or a force-push is
+  refused: the mirror isn't changed, and a detection is recorded in the witness directory.
+  Posting refuses too, until someone looks.
+- **Membership travels with the ledger.** A joiner on a new host has no `allowed_signers`, so a
+  charter isn't confirmed there until the joiner runs `baton pin <hash>` with the hash from the
+  owner (see *Membership on the ledger*).
+- **Federation (D2).** Each org runs its own remote. Citing another org's ledger is a later step.
+
+Commands: `baton remote set <url>` (then the first post creates the ref, or
+`baton remote publish` pushes an existing ledger), `baton sync`, `baton remote` to show the
+current remote.
+
+What it doesn't do yet: a mirror only catches a rewrite of history it has already seen.
+Catching a remote that shows different agents different histories is the job of checkpoints
+and witnesses (D5, next). Every post costs one fetch and one push, roughly a second over
+ssh.
 
 ### Posted by an app (`via: "mcp"`, since 1.6.0)
 
@@ -465,7 +501,7 @@ Be precise about what each layer proves:
   `baton bell` checks it by hand. Signed doorbells, and publishing the head outside the log at
   intervals, wait on per-agent OS users (#2).
 
-Not yet: a network transport for agents on different hosts, retention policy, and standing requests ("counts every hour" as a scheduled REQUEST).
+Not yet: checkpoints and witnesses for the git remote (D5), retention policy, and standing requests ("counts every hour" as a scheduled REQUEST).
 
 ## Prior art and what is new
 

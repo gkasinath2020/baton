@@ -79,6 +79,18 @@ reviewed, post it with `--base <sha the diff starts from>`; `check-go` then refu
 `--remote-head <target branch's current head>` equals that base, and names both SHAs when they
 differ. A GO without `--base` behaves as before.
 
+Since 1.16.0, agents on different machines can share one ledger through a git remote:
+
+```sh
+./baton.py remote set git@github.com:acme/team-ledger.git   # any git URL; ssh, https or a path
+./baton.py remote publish        # once, to push an existing ledger; otherwise the first post creates it
+./baton.py sync                  # pull new entries into your local mirror
+```
+
+Posting with a remote fetches, signs on top of the current head and pushes. If another agent
+pushed first, it signs again and retries. Reads stay local and work offline. A mirror refuses
+a remote whose history was rewritten. See SPEC, *Across machines*.
+
 Since 1.15.0, membership can live on the ledger itself (#25):
 
 Before you charter: upgrade every reader to 1.15, make sure every signer's key is in

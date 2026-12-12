@@ -36,7 +36,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.15.0"
+__version__ = "1.16.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -601,8 +601,37 @@ def load():
     return out
 
 
+def seal(entry, prev, require_sig=False):
+    """Give ``entry`` its place after ``prev`` (an entry, or None for the first): seq, prev,
+    hash, and a signature when the author has a key."""
+    entry["seq"] = (prev["seq"] + 1) if prev else 1
+    entry["prev"] = prev["hash"] if prev else GENESIS
+    entry.pop("sig", None)
+    entry["hash"] = entry_hash(entry)
+    mcp = entry.get("via") == "mcp"
+    sig = sign(entry["from"], entry["hash"], mcp=mcp)
+    if sig:
+        entry["sig"] = sig
+    elif mcp:
+        raise BatonError(f"no app key for {entry['from']} (run: baton keygen --mcp "
+                         f"--as {entry['from']}); an app entry is never unsigned")
+    elif require_sig:
+        raise BatonError(f"no signing key for {entry['from']} (run: baton keygen "
+                         f"--as {entry['from']}) and BATON_REQUIRE_SIG is set")
+    return entry
+
+
+def remote_path():
+    """$BATON_HOME/remote.json: where this ledger's sequencer is (D3), if it has one."""
+    return os.path.join(home(), "remote.json")
+
+
 def append(entry, require_sig=False):
-    """Assign seq/prev/hash (and sig) under an exclusive lock and append."""
+    """Assign seq/prev/hash (and sig) under an exclusive lock and append. With a remote
+    sequencer configured, the append is a compare-and-swap there (baton_net)."""
+    if os.path.exists(remote_path()):
+        import baton_net
+        return baton_net.remote_append(entry, require_sig)
     os.makedirs(home(), exist_ok=True)
     with open(ledger_path(), "a+", encoding="utf-8") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
@@ -612,20 +641,7 @@ def append(entry, require_sig=False):
             for line in f:
                 if line.strip():
                     last = line
-            prev = json.loads(last) if last else None
-            entry["seq"] = (prev["seq"] + 1) if prev else 1
-            entry["prev"] = prev["hash"] if prev else GENESIS
-            entry["hash"] = entry_hash(entry)
-            mcp = entry.get("via") == "mcp"
-            sig = sign(entry["from"], entry["hash"], mcp=mcp)
-            if sig:
-                entry["sig"] = sig
-            elif mcp:
-                raise BatonError(f"no app key for {entry['from']} (run: baton keygen --mcp "
-                                 f"--as {entry['from']}); an app entry is never unsigned")
-            elif require_sig:
-                raise BatonError(f"no signing key for {entry['from']} (run: baton keygen "
-                                 f"--as {entry['from']}) and BATON_REQUIRE_SIG is set")
+            seal(entry, json.loads(last) if last else None, require_sig)
             f.seek(0, os.SEEK_END)
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
             f.flush()
@@ -2274,6 +2290,34 @@ def relayed_authority(go, entries):
     return out
 
 
+def cmd_remote(a):
+    import baton_net
+    if a.action == "set":
+        if not a.url:
+            raise BatonError("baton remote set <url>: a git URL (ssh, https or a path)")
+        baton_net.set_remote(a.url)
+        print(f"remote set: {a.url}")
+        if baton_net.fetch()[0] is None:
+            print("the remote has no ledger yet: 'baton remote publish' puts this one there"
+                  if load() else "the remote has no ledger yet: the first post creates it")
+        else:
+            print(f"synced: {len(baton_net.sync())} new entries")
+    elif a.action == "publish":
+        n = baton_net.publish()
+        print(f"published {n} entries to {baton_net.config()['url']}")
+    print(baton_net.status())
+
+
+def cmd_sync(a):
+    import baton_net
+    if not baton_net.config():
+        raise BatonError("no remote: 'baton remote set <url>' first")
+    new = baton_net.sync()
+    for e in new:
+        print(render(e, brief=True))
+    print(f"synced: {len(new)} new entries")
+
+
 def cmd_touches(a):
     print("baton.py touches only the following (#46); tests fail if code grows a write, a "
           "subprocess or a network call that is not listed here.\n")
@@ -2285,6 +2329,16 @@ def cmd_touches(a):
         print()
     print("baton_mcp.py adds none of its own: it writes only through append() and "
           "set_cursor(), and runs nothing.")
+    try:
+        import baton_net
+    except ImportError:
+        return
+    print("\nbaton_net.py, used only when the ledger has a remote (baton remote set):\n")
+    for title, key in (("Writes", "writes"), ("Runs", "runs"), ("Network", "network")):
+        print(title + ":")
+        for fn, what in baton_net.TOUCHES[key].items():
+            print(f"  - {what}   [{fn}()]")
+        print()
 
 
 def cmd_check_go(a):
@@ -2359,6 +2413,14 @@ def main(argv=None):
     s = sub.add_parser("pin", help="trust this charter hash (received out of band) (#25)")
     s.add_argument("hash")
     s.set_defaults(fn=cmd_pin)
+
+    s = sub.add_parser("remote", help="share this ledger through a git remote (D3): "
+                       "set <url> | publish | (show)")
+    s.add_argument("action", nargs="?", choices=("set", "publish", "show"), default="show")
+    s.add_argument("url", nargs="?")
+    s.set_defaults(fn=cmd_remote)
+    s = sub.add_parser("sync", help="fetch the remote's new entries into this mirror")
+    s.set_defaults(fn=cmd_sync)
 
     s = sub.add_parser("post", help="append an entry")
     s.add_argument("--as", dest="as_", required=True)
@@ -2486,4 +2548,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("baton", sys.modules[__name__])  # one module for baton_net too
     main()
