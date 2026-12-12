@@ -1557,22 +1557,24 @@ def relays_answer(e, esc, interested):
 
 
 def escalation_state(esc, entries):
-    """(answer, conflicting relays). The answer is the human's latest signed answer; else the
-    escalator's withdrawing CORRECT; else the relays, if they agree. Relays that disagree
-    (one says yes, another no) answer nothing: held until the human signs, or a relayer
-    CORRECTs theirs. Only signed CLI entries count."""
+    """(answer, conflicting relays). Precedence, whatever the order (Mira, #66): the human's
+    latest signed answer always wins; else the escalator's withdrawing CORRECT; else the
+    relays, if they agree. Relays that disagree (one says yes, another no) answer nothing:
+    held until the human signs, or a relayer CORRECTs theirs. Only signed CLI entries
+    count."""
     thread = _thread_of(esc["seq"], entries)
     human, v, junk = esc["to"][0], verifier(entries), junk_seqs(entries)
     interested = interested_parties(esc, entries)
-    own, relays, corrected = None, {}, set()
+    own, withdrawal, relays, corrected = None, None, {}, []
     for e in entries:
         if e["seq"] not in thread or e["seq"] == esc["seq"] or e.get("via") or \
                 e["seq"] in junk or v.check(e) is not True:
             continue
         if e["act"] == "CORRECT":
             if e.get("re") == esc["seq"] and e["from"] == esc["from"]:
-                return e, []
-            corrected.add((e.get("re"), e["from"]))
+                withdrawal = withdrawal or e
+            else:
+                corrected.append(e)
         elif e["act"] in CLOSERS | VERDICTS:
             if e["from"] == human:
                 own = e
@@ -1580,7 +1582,10 @@ def escalation_state(esc, entries):
                 relays[e["from"]] = e
     if own:
         return own, []
-    live = [r for r in relays.values() if (r["seq"], r["from"]) not in corrected]
+    if withdrawal:
+        return withdrawal, []
+    gone = {(c.get("re"), c["from"]) for c in corrected}  # a relayer withdrawing its own relay
+    live = [r for r in relays.values() if (r["seq"], r["from"]) not in gone]
     if not live:
         return None, []
     if len({r["act"] in ("DONE", "GO") for r in live}) > 1:
@@ -1990,6 +1995,22 @@ def cmd_keygen(a):
           + ("--mcp " if a.mcp else "") + f"--key '{pub}'")
 
 
+def _warn_interested_relay(a):
+    """Hallmark, #66: tell an interested party at post time that its relay won't answer."""
+    entries = load()
+    by = {e["seq"]: e for e in entries}
+    if a.re not in by:
+        return
+    root = _thread_root(a.re, by)
+    for x in sorted(_thread_of(root, entries)):
+        esc = by[x]
+        if esc["act"] == "ESCALATE" and esc["to"][0] == a.principal.strip() and \
+                a.as_ in interested_parties(esc, entries):
+            print(f"warning: you're an interested party in escalation #{x} (its escalator, a "
+                  "GO author, or the requester), so this relay won't answer it (#66)",
+                  file=sys.stderr)
+
+
 def cmd_post(a):
     if a.act.upper() in ADMIN_ACTS:
         raise BatonError(f"post {a.act.upper()} with 'baton charter', 'baton admit', "
@@ -1997,6 +2018,8 @@ def cmd_post(a):
     text = a.text
     if text == "-":
         text = sys.stdin.read().strip()
+    if a.principal and a.act.upper() in CLOSERS | VERDICTS and a.re:
+        _warn_interested_relay(a)
     if os.path.exists(remote_path()):
         # Mercator, #62: check --re, recipients and the guards against the shared ledger as
         # it is now, not this mirror's older copy (the append re-checks after its fetch)

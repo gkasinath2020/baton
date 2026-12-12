@@ -3089,6 +3089,31 @@ class Escalate(BatonCase):
                   "--text", "ship it")
         self.assertEqual(self.go_ok().returncode, 0)
 
+    def test_the_humans_signed_answer_wins_in_either_order(self):
+        # Mira, #66: precedence must not depend on the order of the human's answer and the
+        # escalator's withdrawal
+        self.escalate()
+        self.post("--as", "gk", "--to", "forge", "--act", "DECLINE", "--re", "3",
+                  "--text", "no")
+        self.post("--as", "forge", "--to", "gk", "--act", "CORRECT", "--re", "3",
+                  "--text", "withdrawn")
+        self.assertIn("who said DECLINE", self.go_ok().stdout)
+
+    def test_a_human_answer_after_a_withdrawal_still_counts(self):
+        self.escalate()
+        self.post("--as", "forge", "--to", "gk", "--act", "CORRECT", "--re", "3",
+                  "--text", "withdrawn")
+        self.post("--as", "gk", "--to", "forge", "--act", "DECLINE", "--re", "3",
+                  "--text", "no anyway")
+        self.assertIn("who said DECLINE", self.go_ok().stdout)
+
+    def test_an_interested_relay_is_warned_at_post_time(self):
+        self.escalate()
+        r = self.post("--as", "assay", "--to", "forge", "--act", "DONE", "--re", "3",
+                      "--text", "gk says ship", "--principal", "gk",
+                      "--principal-said", "ship it")
+        self.assertIn("interested party in escalation #3", r.stderr)
+
     def test_an_unsigned_escalate_holds_until_its_named_author_corrects_it(self):
         sys.path.insert(0, ROOT)
         import baton

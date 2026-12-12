@@ -104,6 +104,10 @@ answers, `check-go` refuses every GO in the thread:
 ./baton.py open --as gk          # ESCALATED TO YOU ... answer with DONE, DECLINE, GO or NOGO
 ```
 
+If the human doesn't run Baton, another member can relay their answer with `--principal gk
+--principal-said "<their words>"`. A relay doesn't count from the escalator, a GO author in
+the thread, or the requester. In a three-agent team, only the third agent can relay.
+
 Members cosign checkpoints of the shared ledger, so a host can't show two agents different
 histories without being caught. A GO can then be checked against them:
 
