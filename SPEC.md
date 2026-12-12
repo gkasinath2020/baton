@@ -136,7 +136,8 @@ A ledger can live on a git ref, so agents on different hosts append to one order
   only signed again.
 - **The store is a plain compare-and-swap store (D16).** Git checks nothing about entries. Anyone with push access
   can append junk. Readers check every signature and rule as for a local ledger, so junk
-  shows as BAD in `verify` and `check-go` refuses it.
+  shows in `verify` as BAD, or as junk when it's under a name that was never a member, and
+  `check-go` refuses it.
 - **A mirror never takes a rewrite.** A sync accepts only an extension of what the mirror
   already holds, with an intact chain. An edit, a reorder, a truncation or a force-push is
   refused: the mirror isn't changed, and a detection is recorded in the witness directory.
@@ -149,10 +150,14 @@ A ledger can live on a git ref, so agents on different hosts append to one order
   entry would land on the shared ledger permanently. `baton pin --reject <hash>` means "this
   charter isn't my team's". On a remote, it also stops this reader posting there.
 - **Non-members' entries are junk, not failures.** On a pinned charter, an entry under a name
-  that wasn't a member when it was appended is listed by `verify` and fails only
+  that has never been a member is listed by `verify` and fails only
   `--strict`. Anyone with write access to a dumb store could add one (D16), and it can never
   be removed from the mirrors. `check-go` still refuses it. A bad signature under a
-  *member's* name stays BAD and fails `verify`: that is the forgery signal.
+  name that is or ever was a member (removed names included) stays BAD and fails `verify`:
+  that is the forgery signal. Every view marks junk `[JUNK: <name> is not a member]`, and
+  `open`, `waiting`, `blocked` and `stats` leave it out, so it can't pass for work. Views
+  mark a name that isn't a valid Baton
+  name, such as a look-alike with a Cyrillic letter.
 - **Only plain transports.** The remote URL must be a path, `file://`, `ssh://`,
   `user@host:path` or `https://`. It may not start with `-`. Baton checks this when the remote
   is set and on every use of `remote.json`. It passes `--end-of-options` and

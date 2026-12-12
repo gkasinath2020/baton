@@ -511,7 +511,11 @@ class Verifier:
         if self.charter is None or e["seq"] <= self.charter["seq"] or e["act"] in ADMIN_ACTS:
             return False
         st = self.state_for(e["seq"])
-        return bool(st) and not any(signers_for(st, e["from"], ns) for ns in NAMESPACES)
+        if not st or any(signers_for(st, e["from"], ns) for ns in NAMESPACES):
+            return False
+        # Assay, #62: a name that was ever admitted (now a tombstone) is not junk: an entry
+        # under it after its REMOVE is a forgery or a revoked key at work, so it stays BAD
+        return not any(n == e["from"] for (n, _) in st)
 
     def members(self, at=None):
         return self.state if at is None else self.state_for(at + 1)
@@ -539,6 +543,23 @@ def verifier(entries):
         _VERIFIERS.clear()
         _VERIFIERS[k] = Verifier(entries)
     return _VERIFIERS[k]
+
+
+_JUNK = {}
+
+
+def junk_seqs(entries):
+    """Hallmark, #62: seqs of entries under names that have never been members of the
+    pinned charter. Cheap (no signature checks), computed once per ledger state, so every
+    view can mark them and the work lists can leave them out."""
+    if not entries:
+        return frozenset()
+    k = (id(entries), len(entries), entries[-1].get("hash"))
+    if k not in _JUNK:
+        _JUNK.clear()
+        v = verifier(entries)
+        _JUNK[k] = frozenset(e["seq"] for e in entries if v.is_junk(e))
+    return _JUNK[k]
 
 
 def signature_report(entries):
@@ -1225,6 +1246,11 @@ def render(e, sup=None, brief=False, entries=None):
     sup = sup or {}
     ref, ev, g = e.get("ref", {}), e.get("evidence", {}), e.get("guard", {})
     head = f"#{e['seq']} {e['ts'][11:16]}Z {e['from']}→{','.join(e['to'])} {e['act']}"
+    if entries is not None and e["seq"] in junk_seqs(entries):
+        head = f"[JUNK: {e['from']} is not a member; don't act on it] " + head
+    odd = [n for n in [e["from"]] + list(e["to"]) if n != "*" and not NAME.match(n)]
+    if odd:  # Assay, #62: a look-alike name ("bоss", Cyrillic о) must not pass for a real one
+        head += f" [NOT A VALID NAME: {', '.join(ascii(n) for n in odd)}]"
     if e.get("severity"):
         head += f" [{e['severity']}]"
     if "blocked_on" in e:
@@ -1384,14 +1410,16 @@ def by_severity(reqs, entries):
 
 def open_requests(who, entries):
     """REQUESTs addressed to ``who`` that ``who`` has not closed (what ``who`` owes)."""
-    closed = _closed_by(entries, lambda e: e["from"] == who)
+    closed, junk = _closed_by(entries, lambda e: e["from"] == who), junk_seqs(entries)
     return by_severity([e for e in entries if e["act"] == "REQUEST" and addressed_to(e, who)
-                        and e["from"] != who and e["seq"] not in closed], entries)
+                        and e["from"] != who and e["seq"] not in closed
+                        and e["seq"] not in junk], entries)
 
 
 def waiting_requests(who, entries):
     """``who``'s own REQUESTs that nobody else has closed (what ``who`` is waiting on)."""
-    closed = _closed_by(entries, lambda e: e["from"] != who)
+    junk = junk_seqs(entries)
+    closed = _closed_by(entries, lambda e: e["from"] != who and e["seq"] not in junk)
     return by_severity([e for e in entries if e["act"] == "REQUEST" and e["from"] == who
                         and e["seq"] not in closed], entries)
 
@@ -1425,9 +1453,9 @@ def blocked_items(entries):
     ``blocked_on`` again, which replaces it (``--blocked-on -`` clears; a new list becomes
     the open item), or (c) closes it: DONE, DECLINE, GO or NOGO. Nothing expires.
     """
-    out = []
+    out, junk = [], junk_seqs(entries)
     for e in entries:
-        if not e.get("blocked_on"):
+        if not e.get("blocked_on") or e["seq"] in junk:
             continue
         thread = _thread_of(e["seq"], entries)  # once per blocked entry, not per entry
         later = [x for x in entries if x["seq"] in thread and x["seq"] > e["seq"]]
@@ -2348,6 +2376,8 @@ def cmd_stats(a):
     if a.window < 1:
         raise BatonError("--window must be 1 or more")
     entries = load()
+    junk = junk_seqs(entries)
+    entries = [e for e in entries if e["seq"] not in junk]  # Hallmark, #62
     for act, r in exception_rates(entries, a.window).items():
         print(f"{act}: {_rate(r['exception'], r['total'])} with a CI exception; "
               f"last {r['recent']}: {_rate(r['recent_exception'], r['recent'])}")
