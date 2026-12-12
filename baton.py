@@ -34,7 +34,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.14.0"
+__version__ = "1.14.1"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -181,8 +181,10 @@ def keygen(who, mcp=False):
     os.makedirs(keys_dir(), mode=0o700, exist_ok=True)
     kp = os.path.join(keys_dir(), who + (".mcp" if mcp else ""))  # never the legacy store
     ns = MCP_NAMESPACE if mcp else NAMESPACE
-    if os.path.exists(kp):
-        raise BatonError(f"{kp} already exists; refusing to overwrite a signing key")
+    existing = key_path(who, mcp)  # includes a pre-1.14 key in ~/.baton/keys (Mira, #57)
+    if os.path.exists(existing):
+        raise BatonError(f"{existing} already exists; refusing to overwrite a signing key "
+                         "(a second key for the same name would also be trusted)")
     r = _ssh_keygen(["-q", "-t", "ed25519", "-N", "", "-C", f"{who}@{ns}", "-f", kp])
     if r.returncode:
         raise BatonError("ssh-keygen failed: " + r.stderr.decode().strip())
@@ -1557,6 +1559,8 @@ def _rate(x, n):
 
 
 def cmd_stats(a):
+    if a.window < 1:
+        raise BatonError("--window must be 1 or more")
     entries = load()
     for act, r in exception_rates(entries, a.window).items():
         print(f"{act}: {_rate(r['exception'], r['total'])} with a CI exception; "

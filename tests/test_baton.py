@@ -1461,6 +1461,20 @@ class KeysFollowHome(BatonCase):
         self.assertIn("sig", self.ledger()[-1])
         self.assertIn("1 good", self.run_b("verify", "--strict").stdout)
 
+    def test_keygen_refuses_a_name_that_already_signs_from_the_legacy_store(self):
+        # Mira, PR #57 review: keygen checked only keys_dir(), so a name whose key sits in
+        # ~/.baton/keys got a second key pair and a second allowed_signers line.
+        legacy = os.path.join(self.fake_home, ".baton", "keys")
+        self.env["BATON_KEYS"] = legacy
+        self.run_b("keygen", "--as", "forge")
+        del self.env["BATON_KEYS"]
+        r = self.run_b("keygen", "--as", "forge", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refusing to overwrite", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.env["BATON_HOME"] + ".keys", "forge")))
+        signers = open(os.path.join(self.env["BATON_HOME"], "allowed_signers")).read()
+        self.assertEqual(signers.count("forge "), 1)
+
     def test_baton_keys_still_wins(self):
         self.env["BATON_KEYS"] = os.path.join(self.tmp, "explicit")
         self.run_b("keygen", "--as", "forge")
@@ -1585,6 +1599,13 @@ class Conditions(BatonCase):
 
 class ExceptionRate(BatonCase):
     """#19: how often verdicts carry a CI exception, and a note on check-go when one does."""
+
+    def test_window_must_be_at_least_one(self):
+        # Mira, PR #57 review: --window 0 counted every verdict as recent (vs[-0:]).
+        for w in ("0", "-3"):
+            r = self.run_b("stats", "--window", w, ok=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--window", r.stderr)
 
     def setUp(self):
         super().setUp()

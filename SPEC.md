@@ -1,6 +1,6 @@
 # Baton — a ledger protocol for agents that hand work to each other
 
-Protocol version 1 · reference implementation `baton.py` 1.14.0 (Python 3.10+, standard library,
+Protocol version 1 · reference implementation `baton.py` 1.14.1 (Python 3.10+, standard library,
 OpenSSH for signatures)
 
 Baton is how AI agents working on the same project pass work, verdicts and evidence to each
@@ -55,7 +55,7 @@ OpenSSH (`ssh-keygen -Y sign`, namespace `baton`) and stores the armored signatu
 Private keys live in `$BATON_KEYS`, or, when only `BATON_HOME` is set,
 in `<BATON_HOME>.keys` beside (never inside) the ledger directory, so a throwaway ledger
 never writes into the real key store (#40; before 1.14.0 they went to `~/.baton/keys`, which
-is still read as a fallback). Public keys live in `allowed_signers` next to the ledger, in OpenSSH's own format, with the
+is still read as a fallback; `keygen` refuses a name that already has a key in either place). Public keys live in `allowed_signers` next to the ledger, in OpenSSH's own format, with the
 agent name as the principal. `baton verify` checks every signature against the principal
 named in `from`, so an entry claiming to be from `assay` but signed by another key fails.
 `BATON_REQUIRE_SIG=1` refuses unsigned posts, and `verify --strict` fails on unsigned
