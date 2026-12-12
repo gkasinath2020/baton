@@ -1558,8 +1558,8 @@ def relays_answer(e, esc, interested):
 
 def escalation_state(esc, entries):
     """(answer, conflicting relays). Precedence, whatever the order (Mira, #66): the human's
-    latest signed answer always wins; else the escalator's withdrawing CORRECT; else the
-    relays, if they agree. Relays that disagree (one says yes, another no) answer nothing:
+    latest signed answer always wins; else the escalator's withdrawing CORRECT, unless a
+    relayed answer says no (Assay, #66); else the relays, if they agree. Relays that disagree (one says yes, another no) answer nothing:
     held until the human signs, or a relayer CORRECTs theirs. Only signed CLI entries
     count."""
     thread = _thread_of(esc["seq"], entries)
@@ -1582,13 +1582,17 @@ def escalation_state(esc, entries):
                 relays[e["from"]] = e
     if own:
         return own, []
-    if withdrawal:
-        return withdrawal, []
     gone = {(c.get("re"), c["from"]) for c in corrected}  # a relayer withdrawing its own relay
     live = [r for r in relays.values() if (r["seq"], r["from"]) not in gone]
+    conflict = len({r["act"] in ("DONE", "GO") for r in live}) > 1
+    said_no = any(r["act"] in ("DECLINE", "NOGO") for r in live)
+    # Assay, #66: the escalator may withdraw an unanswered escalation or one relayed as yes,
+    # but not walk away from a relayed no or a disagreement
+    if withdrawal and not said_no:
+        return withdrawal, []
     if not live:
         return None, []
-    if len({r["act"] in ("DONE", "GO") for r in live}) > 1:
+    if conflict:
         return None, sorted(live, key=lambda r: r["seq"])
     return max(live, key=lambda r: r["seq"]), []
 

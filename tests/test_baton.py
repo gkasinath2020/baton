@@ -3107,6 +3107,24 @@ class Escalate(BatonCase):
                   "--text", "no anyway")
         self.assertIn("who said DECLINE", self.go_ok().stdout)
 
+    def test_the_escalator_cannot_withdraw_past_a_relayed_no(self):
+        self.run_b("keygen", "--as", "hallmark")
+        self.escalate()
+        self.relay("hallmark", "DECLINE", "no, hold it")
+        self.post("--as", "forge", "--to", "gk", "--act", "CORRECT", "--re", "3",
+                  "--text", "withdrawn")
+        r = self.go_ok()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("who said DECLINE", r.stdout)
+
+    def test_the_escalator_can_withdraw_past_a_relayed_yes(self):
+        self.run_b("keygen", "--as", "hallmark")
+        self.escalate()
+        self.relay("hallmark")
+        self.post("--as", "forge", "--to", "gk", "--act", "CORRECT", "--re", "3",
+                  "--text", "withdrawn")
+        self.assertEqual(self.go_ok().returncode, 0)
+
     def test_an_interested_relay_is_warned_at_post_time(self):
         self.escalate()
         r = self.post("--as", "assay", "--to", "forge", "--act", "DONE", "--re", "3",

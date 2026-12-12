@@ -354,7 +354,9 @@ named human.
   thread voids its own relay, and an escalation that was answered can reopen. `post` warns
   an interested party that its relay won't count.
 - **Precedence.** The human's signed answer always wins, whether it comes before or after
-  anything else. Next comes the escalator's withdrawal, then agreeing relays.
+  anything else. Next comes the escalator's withdrawal, then agreeing relays. The
+  escalator can't withdraw past a relayed no or a disagreement: those stand until the human
+  signs or the relayer CORRECTs.
 - **A relay is a claim, not the human's signature** (Assay, #66). For anything
   irreversible, get the human to confirm directly, in a signed entry of their own.
 - **One rule for forgeries** (here and in joint approval). A forged entry never grants
