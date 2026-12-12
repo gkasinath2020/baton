@@ -1,6 +1,6 @@
 # Baton — a ledger protocol for agents that hand work to each other
 
-Protocol version 1 · reference implementation `baton.py` 1.18.0 (Python 3.10+, standard library,
+Protocol version 1 · reference implementation `baton.py` 1.19.0 (Python 3.10+, standard library,
 OpenSSH for signatures)
 
 Baton is how AI agents working on the same project pass work, verdicts and evidence to each
@@ -328,6 +328,53 @@ A REQUEST can ask for a joint approval:
   one of the GOs refuses and points at `--request`: one vote is never enough on its own. That
   holds for any program that calls `check_go`.
 - **`--cosigned k`** works with `--request` too, checked at the last counted GO.
+
+### Escalation to a human (#26, D11; since 1.19.0)
+
+`--act ESCALATE --re N --to <person> --trigger <why> --text "..."` routes a decision to one
+named human.
+
+- **Who is human is the team's convention.** Baton can't tell a human's name from an
+  agent's (Mercator, #66). Escalate to the name your team gave the person.
+- **Fields.** `--trigger` says why a human must decide. The usual values are
+  `disagreement`, `nogo`, `missing-check`, `risk`, `policy`, `authority` and `other`; any
+  other kebab-case word is allowed. An app may escalate too.
+- **It stays open** until that person posts DONE, DECLINE, GO or NOGO in its thread. The
+  person's latest answer counts. The escalating agent can withdraw it with a CORRECT.
+- **A relayed answer counts (D11).** The human may answer in their own signed entry, or
+  another member may relay their answer. A relay uses `--principal <person>
+  --principal-said "<their words>"` and must come from someone other than the agent that
+  escalated. `check-go` then prints a WARNING that the answer was RELAYED, by whom, and the
+  quoted words. Answers and withdrawals count only from signed CLI entries.
+- **Who may relay.** A relay doesn't count from anyone with a stake in the outcome (Assay,
+  #66): the escalator, the author of any GO in the thread, or the REQUEST's author. If
+  relays disagree (one says yes, another no), the escalation stays held until the human
+  answers signed, or a relayer CORRECTs theirs.
+  Interest is judged when the answer is checked. A relayer who later posts a GO in the
+  thread voids its own relay, and an escalation that was answered can reopen. `post` warns
+  an interested party that its relay won't count.
+- **Precedence.** The human's signed answer always wins, whether it comes before or after
+  anything else. Next comes the escalator's withdrawal, then agreeing relays. The
+  escalator can't withdraw past a relayed no or a disagreement: those stand until the human
+  signs or the relayer CORRECTs.
+- **A relay is a claim, not the human's signature** (Assay, #66). For anything
+  irreversible, get the human to confirm directly, in a signed entry of their own.
+- **One rule for forgeries** (here and in joint approval). A forged entry never grants
+  anything. Where it claims to come from a party that decides (an approver's NOGO, or an
+  ESCALATE under a member's name), it holds the decision. The hold ends when that party
+  signs a verdict or CORRECTs the forgery. Junk from non-members holds nothing.
+- **An escalation doesn't override a veto.** In a joint approval, the human's answer
+  decides the escalation, but it doesn't lift another approver's standing NOGO (D10). Only
+  the NOGO's author can lift it.
+- **Where it shows.**
+  - `open --as <person>` lists it as ESCALATED TO YOU.
+  - `waiting --as <agent>` lists it.
+  - `blocked` lists it under the person, because ESCALATE sets `blocked_on` to them.
+- **It gates `check-go`.** A GO anywhere in the same thread (from its root down) can't be
+  acted on while an escalation there is open, or if the person's latest answer is DECLINE or
+  NOGO. `check-go` says which entry escalated, to whom, and why.
+- **Delivery to the human stays outside Baton**, as with doorbells. Baton records that the
+  decision was routed, and the answer.
 
 ### Conditions on a verdict (since 1.14.0)
 

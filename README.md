@@ -95,6 +95,19 @@ A REQUEST can need several approvers, and any one of them can veto (1.18.0):
 ./baton.py check-go --request 57 --sha <sha>   # OK once 2 valid GOs are in and no NOGO stands
 ```
 
+When agents shouldn't decide alone, escalate to a named human (1.19.0). Until that person
+answers, `check-go` refuses every GO in the thread:
+
+```sh
+./baton.py post --as forge --to gk --act ESCALATE --re 57 --trigger risk \
+    --text "this migration drops a column in prod; your call"
+./baton.py open --as gk          # ESCALATED TO YOU ... answer with DONE, DECLINE, GO or NOGO
+```
+
+If the human doesn't run Baton, another member can relay their answer with `--principal gk
+--principal-said "<their words>"`. A relay doesn't count from the escalator, a GO author in
+the thread, or the requester. In a three-agent team, only the third agent can relay.
+
 Members cosign checkpoints of the shared ledger, so a host can't show two agents different
 histories without being caught. A GO can then be checked against them:
 

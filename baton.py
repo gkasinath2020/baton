@@ -36,7 +36,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.18.0"
+__version__ = "1.19.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -47,7 +47,7 @@ NAMESPACE = "baton"
 MCP_NAMESPACE = "baton-mcp"
 #: What an app may post. Approvals (GO, NOGO), closers (DONE, DECLINE) and CORRECT, which
 #: can supersede a GO, stay CLI-only (#30).
-MCP_ACTS = {"INFORM", "REQUEST", "ACK", "FINDING", "COUNT"}
+MCP_ACTS = {"INFORM", "REQUEST", "ACK", "FINDING", "COUNT", "ESCALATE"}
 
 ACTS = {
     # act: (needs_re, needs_text)
@@ -61,6 +61,7 @@ ACTS = {
     "FINDING": (False, True),
     "COUNT": (False, False),
     "CORRECT": (True, True),
+    "ESCALATE": (True, True),  # #26 (D11): a decision routed to one named human
     # membership on the ledger (#25): posted with baton charter/admit/remove/rotate
     "ADMIT": (False, False),
     "REMOVE": (False, True),
@@ -81,6 +82,9 @@ CLOSERS = {"DONE", "DECLINE"}
 #: Views only: closing never makes a GO valid (that is ``check-go``), and an entry with no
 #: ``--re`` closes nothing.
 VERDICTS = {"GO", "NOGO"}
+#: Why an agent escalated (#26). Kebab-case; these are the usual ones, others are allowed.
+TRIGGERS = ("disagreement", "nogo", "missing-check", "risk", "policy", "authority", "other")
+TRIGGER = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 # Acts whose scope or correction must survive skimming: read --brief prints them in full.
 FULL_IN_BRIEF = {"GO", "NOGO", "FINDING", "CORRECT"}
 # Guard verdicts worth a reader's attention. Others ("allowed", "monitored", "unchecked")
@@ -899,6 +903,14 @@ def validate(e, entries):
             raise BatonError("the requester can't be one of its own approvers")
         if not SHA40.match((e.get("ref") or {}).get("sha", "")):
             raise BatonError("a joint approval binds to an exact commit: give --sha")
+    if act == "ESCALATE":
+        if len(e["to"]) != 1 or e["to"][0] == "*" or e["to"][0] == e["from"]:
+            raise BatonError("ESCALATE goes --to exactly one named person, not yourself or *")
+        if not TRIGGER.match(e.get("trigger") or ""):
+            raise BatonError("ESCALATE needs --trigger: why a human must decide, e.g. "
+                             + ", ".join(TRIGGERS))
+    elif "trigger" in e:
+        raise BatonError("--trigger is for ESCALATE")
     if e.get("conditions") and act not in VERDICTS:
         raise BatonError(f"--conditions is for GO and NOGO, not {act}")
     if "severity" in e:
@@ -1349,6 +1361,8 @@ def render(e, sup=None, brief=False, entries=None):
         lines.append(f"  test: {c}")
     for c in e.get("conditions", []):
         lines.append(f"  CONDITION: {c}")
+    if e.get("trigger"):
+        lines.append(f"  ESCALATED TO {e['to'][0]}, trigger: {e['trigger']}")
     if e.get("needs"):
         lines.append(f"  NEEDS {e['needs']['n']} GO(s) from: {', '.join(e['needs']['approvers'])}"
                      " (any one's NOGO vetoes)")
@@ -1514,6 +1528,145 @@ def by_severity(reqs, entries):
     return sorted(reqs, key=lambda e: rank.get(severity_of(e, entries), len(SEVERITIES)))
 
 
+def _thread_root(seq, by):
+    root, seen = seq, set()
+    while by.get(root, {}).get("re") in by and root not in seen:
+        seen.add(root)
+        root = by[root]["re"]
+    return root
+
+
+def interested_parties(esc, entries):
+    """Who may not relay the human's answer (Assay, #66): the escalator, the author of every
+    GO in the thread, and the REQUEST's author at its root."""
+    by = {e["seq"]: e for e in entries}
+    root = _thread_root(esc["seq"], by)
+    out = {esc["from"]} | {by[x]["from"] for x in _thread_of(root, entries)
+                           if by[x]["act"] == "GO"}
+    if by[root]["act"] == "REQUEST":
+        out.add(by[root]["from"])
+    return out
+
+
+def relays_answer(e, esc, interested):
+    """D11: a member relays the human's answer: --principal <human> with their words, from
+    someone with no stake in the outcome."""
+    pr = e.get("principal") or {}
+    return pr.get("name") == esc["to"][0] and bool(pr.get("said")) and \
+        e["from"] != esc["to"][0] and e["from"] not in interested
+
+
+def escalation_state(esc, entries):
+    """(answer, conflicting relays). Precedence, whatever the order (Mira, #66): the human's
+    latest signed answer always wins; else the escalator's withdrawing CORRECT, unless a
+    relayed answer says no (Assay, #66); else the relays, if they agree. Relays that disagree (one says yes, another no) answer nothing:
+    held until the human signs, or a relayer CORRECTs theirs. Only signed CLI entries
+    count."""
+    thread = _thread_of(esc["seq"], entries)
+    human, v, junk = esc["to"][0], verifier(entries), junk_seqs(entries)
+    interested = interested_parties(esc, entries)
+    own, withdrawal, relays, corrected = None, None, {}, []
+    for e in entries:
+        if e["seq"] not in thread or e["seq"] == esc["seq"] or e.get("via") or \
+                e["seq"] in junk or v.check(e) is not True:
+            continue
+        if e["act"] == "CORRECT":
+            if e.get("re") == esc["seq"] and e["from"] == esc["from"]:
+                withdrawal = withdrawal or e
+            else:
+                corrected.append(e)
+        elif e["act"] in CLOSERS | VERDICTS:
+            if e["from"] == human:
+                own = e
+            elif relays_answer(e, esc, interested):
+                relays[e["from"]] = e
+    if own:
+        return own, []
+    gone = {(c.get("re"), c["from"]) for c in corrected}  # a relayer withdrawing its own relay
+    live = [r for r in relays.values() if (r["seq"], r["from"]) not in gone]
+    conflict = len({r["act"] in ("DONE", "GO") for r in live}) > 1
+    said_no = any(r["act"] in ("DECLINE", "NOGO") for r in live)
+    # Assay, #66: the escalator may withdraw an unanswered escalation or one relayed as yes,
+    # but not walk away from a relayed no or a disagreement
+    if withdrawal and not said_no:
+        return withdrawal, []
+    if not live:
+        return None, []
+    if conflict:
+        return None, sorted(live, key=lambda r: r["seq"])
+    return max(live, key=lambda r: r["seq"]), []
+
+
+def escalation_answer(esc, entries):
+    return escalation_state(esc, entries)[0]
+
+
+def real_escalation(e, entries):
+    """An ESCALATE that counts: signed (CLI or app key), from a member (Assay, #66)."""
+    return e["act"] == "ESCALATE" and e["seq"] not in junk_seqs(entries) and \
+        verifier(entries).check(e) is True
+
+
+def open_escalations(entries, to=None, by=None):
+    return [e for e in entries if real_escalation(e, entries)
+            and (to is None or e["to"][0] == to) and (by is None or e["from"] == by)
+            and escalation_answer(e, entries) is None]
+
+
+def escalation_problem(seq, entries):
+    """Why GO #seq can't be acted on because of an escalation in its thread, or None."""
+    by = {e["seq"]: e for e in entries}
+    root, seen = seq, set()
+    while by.get(root, {}).get("re") in by and root not in seen:
+        seen.add(root)
+        root = by[root]["re"]
+    junk, v = junk_seqs(entries), verifier(entries)
+    for x in sorted(_thread_of(root, entries)):
+        esc = by[x]
+        if esc["act"] != "ESCALATE" or x in junk:  # a non-member's junk holds nothing
+            continue
+        ans, conflict = escalation_state(esc, entries)
+        who, why = esc["to"][0], esc.get("trigger")
+        if v.check(esc) is not True:
+            # one rule with joint approval (Assay, #66): a forgery never grants, but one in
+            # a deciding party's name holds until that party signs or CORRECTs
+            if ans is None or ans["act"] != "CORRECT":
+                return (f"held: #{x} is an unverified ESCALATE from {esc['from']}: "
+                        f"{esc['from']} must CORRECT it (signed, from the CLI) if it isn't "
+                        "theirs, or post it again signed")
+            continue
+        if conflict:
+            return (f"#{x} escalated this to {who} ({why}); relayed answers disagree ("
+                    + ", ".join(f"#{r['seq']} {r['act']} relayed by {r['from']}"
+                                for r in conflict)
+                    + f"): held until {who} answers signed, or a relayer CORRECTs theirs")
+        if ans is None:
+            return (f"#{x} escalated this to {who} ({why}) and {who} hasn't answered: a "
+                    "human decides here")
+        if ans["act"] in ("DECLINE", "NOGO"):
+            return f"#{x} escalated this to {who} ({why}), who said {ans['act']} in #{ans['seq']}"
+    return None
+
+
+def relayed_escalation_answers(seq, entries):
+    """Warnings for check-go: escalations in GO #seq's thread answered by a relay (D11)."""
+    by = {e["seq"]: e for e in entries}
+    root, seen = seq, set()
+    while by.get(root, {}).get("re") in by and root not in seen:
+        seen.add(root)
+        root = by[root]["re"]
+    out = []
+    for x in sorted(_thread_of(root, entries)):
+        if real_escalation(by[x], entries):
+            ans = escalation_answer(by[x], entries)
+            if ans and ans["from"] != by[x]["to"][0] and ans["act"] != "CORRECT":
+                out.append(f"escalation #{x}: {by[x]['to'][0]}'s answer {ans['act']} #"
+                           f"{ans['seq']} was RELAYED by {ans['from']}, not signed by "
+                           f"{by[x]['to'][0]}: \"{ans['principal']['said']}\"")
+    return out
+    return None
+
+
 def open_requests(who, entries):
     """REQUESTs addressed to ``who`` that ``who`` has not closed (what ``who`` owes)."""
     closed, junk = _closed_by(entries, lambda e: e["from"] == who), junk_seqs(entries)
@@ -1562,6 +1715,10 @@ def blocked_items(entries):
     out, junk = [], junk_seqs(entries)
     for e in entries:
         if not e.get("blocked_on") or e["seq"] in junk:
+            continue
+        if e["act"] == "ESCALATE":  # Hallmark, #66: agree with check-go and waiting
+            if real_escalation(e, entries) and escalation_answer(e, entries) is None:
+                out.append((e, e["blocked_on"]))
             continue
         thread = _thread_of(e["seq"], entries)  # once per blocked entry, not per entry
         later = [x for x in entries if x["seq"] in thread and x["seq"] > e["seq"]]
@@ -1842,6 +1999,22 @@ def cmd_keygen(a):
           + ("--mcp " if a.mcp else "") + f"--key '{pub}'")
 
 
+def _warn_interested_relay(a):
+    """Hallmark, #66: tell an interested party at post time that its relay won't answer."""
+    entries = load()
+    by = {e["seq"]: e for e in entries}
+    if a.re not in by:
+        return
+    root = _thread_root(a.re, by)
+    for x in sorted(_thread_of(root, entries)):
+        esc = by[x]
+        if esc["act"] == "ESCALATE" and esc["to"][0] == a.principal.strip() and \
+                a.as_ in interested_parties(esc, entries):
+            print(f"warning: you're an interested party in escalation #{x} (its escalator, a "
+                  "GO author, or the requester), so this relay won't answer it (#66)",
+                  file=sys.stderr)
+
+
 def cmd_post(a):
     if a.act.upper() in ADMIN_ACTS:
         raise BatonError(f"post {a.act.upper()} with 'baton charter', 'baton admit', "
@@ -1849,6 +2022,8 @@ def cmd_post(a):
     text = a.text
     if text == "-":
         text = sys.stdin.read().strip()
+    if a.principal and a.act.upper() in CLOSERS | VERDICTS and a.re:
+        _warn_interested_relay(a)
     if os.path.exists(remote_path()):
         # Mercator, #62: check --re, recipients and the guards against the shared ledger as
         # it is now, not this mirror's older copy (the append re-checks after its fetch)
@@ -1882,6 +2057,10 @@ def cmd_post(a):
             raise BatonError("--needs N and --approvers a,b,c go together")
         e["needs"] = {"n": a.needs,
                       "approvers": [x.strip() for x in a.approvers.split(",") if x.strip()]}
+    if a.trigger:
+        e["trigger"] = a.trigger.strip().lower()
+        if e["act"] == "ESCALATE" and a.blocked_on is None:
+            e["blocked_on"] = list(e["to"])  # shows in 'baton blocked' until answered
     if a.subject:
         e["subject"] = a.subject
     if text:
@@ -2253,16 +2432,25 @@ def cmd_read(a):
 def cmd_open(a):
     entries = load()
     sup = superseded(entries)
+    escs = [e for e in open_escalations(entries, to=a.as_) if e["seq"] >= a.since]
+    for e in escs:
+        print(render(e, sup, entries=entries) + f"\n  [ESCALATED TO YOU: {e['trigger']}; "
+              "answer with DONE, DECLINE, GO or NOGO --re this. Your answer decides this "
+              "escalation; it doesn't lift another approver's standing NOGO (D10)]\n")
     reqs = [e for e in open_requests(a.as_, entries) if e["seq"] >= a.since]
     for e in reqs:
         print(render(e, sup, entries=entries) + "\n  " + request_status(e, entries) + "\n")
-    if not reqs:
+    if not reqs and not escs:  # Hallmark, #66
         print(f"(no open requests for {a.as_})")
 
 
 def cmd_waiting(a):
     entries = load()
     sup = superseded(entries)
+    for e in open_escalations(entries, by=a.as_):
+        if e["seq"] >= a.since:
+            print(render(e, sup, entries=entries) + f"\n  [escalated to {e['to'][0]}: "
+                  "no answer yet]\n")
     reqs = [e for e in waiting_requests(a.as_, entries) if e["seq"] >= a.since]
     for e in reqs:
         print(render(e, sup, entries=entries) + "\n  " + request_status(e, entries) + "\n")
@@ -2467,6 +2655,9 @@ def _check_go(seq, sha, entries, signer=None, remote_head=None):
         w = withdrawn((seq, k), entries)
         if w:  # Assay #2337: an abandon must not quietly pull the ground from under a GO
             return f"#{seq}'s evidence #{seq}.{k} was withdrawn by its author, #{w[0]['seq']}"
+    w = escalation_problem(seq, entries)
+    if w:
+        return w
     for c in e.get("evidence", {}).get("carried", []):  # Assay #2341: carried evidence too
         root = claim_root(c["from"], c["k"], entries)
         w = withdrawn(root, entries)
@@ -2653,7 +2844,7 @@ def cmd_check_joint(a, entries):
     print(f"OK: REQUEST #{a.request} has {len(good)} valid GOs on {a.sha} from distinct "
           f"approvers: " + ", ".join(f"#{g['seq']} {g['from']}" for g in good))
     for g in good:
-        for w in relayed_authority(g, entries):
+        for w in relayed_authority(g, entries) + relayed_escalation_answers(g["seq"], entries):
             print(f"WARNING: {w}")
         for c in g.get("conditions", []):
             print(f"CONDITION from {g['from']}: {c}")
@@ -2685,7 +2876,7 @@ def cmd_check_go(a):
         print(f"NOTE: this GO rests on a CI exception ({go['ref']['exception']}), not a "
               f"pipeline; {_rate(r['exception'], r['total'])} of GOs on this ledger do, last "
               f"{r['recent']}: {_rate(r['recent_exception'], r['recent'])}")
-    for w in relayed_authority(go, entries):
+    for w in relayed_authority(go, entries) + relayed_escalation_answers(go["seq"], entries):
         print(f"WARNING: {w}")
     for c in go.get("conditions", []):  # #52: read at the moment of acting, not later
         print(f"CONDITION from {go['from']}: {c}")
@@ -2756,6 +2947,8 @@ def main(argv=None):
     s.add_argument("--needs", type=int, metavar="N",
                    help="REQUEST: a joint approval needing N GOs from --approvers (#28)")
     s.add_argument("--approvers", metavar="A,B,C", help="who may approve a --needs REQUEST")
+    s.add_argument("--trigger", help="ESCALATE: why a human must decide (" +
+                   ", ".join(TRIGGERS) + ") (#26)")
     s.add_argument("--subject")
     s.add_argument("--severity", metavar="P0..P3",
                    help="FINDING or REQUEST: P0 (worst) to P3; open/waiting list by it (#55)")

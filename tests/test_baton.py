@@ -3001,3 +3001,163 @@ class JointApprovalBypass(BatonCase):
             self.post("--as", who, "--to", "mira", "--act", "CORRECT", "--re", str(nogo),
                       "--text", "overruling mira")
             self.assertIn("vetoed", self.check().stdout, who)
+
+class Escalate(BatonCase):
+    """#26 (D11): ESCALATE routes a decision to one named human, with a trigger; it stays
+    open until they answer, and a GO in that thread can't be acted on meanwhile."""
+
+    def setUp(self):
+        super().setUp()
+        for who in ("forge", "assay", "gk"):
+            self.run_b("keygen", "--as", who)
+        self.post("--as", "forge", "--to", "assay", "--act", "REQUEST", "--text", "release",
+                  "--sha", SHA)
+        self.post("--as", "assay", "--to", "forge", "--act", "GO", "--re", "1", "--sha", SHA,
+                  "--pipeline", "1", "--checked", "a", "--not-checked", "b")
+
+    def escalate(self, **kw):
+        return self.post("--as", "forge", "--to", "gk", "--act", "ESCALATE", "--re", "2",
+                         "--trigger", "risk", "--text", "prod data migration; your call", **kw)
+
+    def go_ok(self):
+        return self.run_b("check-go", "2", "--sha", SHA, ok=False)
+
+    def test_open_until_the_human_answers_and_gates_check_go(self):
+        self.assertEqual(self.go_ok().returncode, 0)
+        self.escalate()
+        r = self.go_ok()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("gk hasn't answered", r.stdout)
+        self.assertIn("ESCALATED TO YOU", self.run_b("open", "--as", "gk").stdout)
+        self.assertIn("escalated to gk", self.run_b("waiting", "--as", "forge").stdout)
+        self.assertIn("waiting on gk", self.run_b("blocked").stdout)
+        # someone else answering doesn't count
+        self.post("--as", "assay", "--to", "forge", "--act", "DONE", "--re", "3",
+                  "--text", "I'd ship it")
+        self.assertNotEqual(self.go_ok().returncode, 0)
+        self.post("--as", "gk", "--to", "forge", "--act", "DONE", "--re", "3",
+                  "--text", "approved, go ahead")
+        self.assertEqual(self.go_ok().returncode, 0)
+        self.assertNotIn("ESCALATED TO YOU", self.run_b("open", "--as", "gk").stdout)
+
+    def test_a_human_decline_blocks_the_go(self):
+        self.escalate()
+        self.post("--as", "gk", "--to", "forge", "--act", "DECLINE", "--re", "3",
+                  "--text", "not this week")
+        r = self.go_ok()
+        self.assertIn("who said DECLINE", r.stdout)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_an_unsigned_answer_from_the_human_does_not_close_it(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        self.escalate()
+        Membership.raw(self, {"from": "gk", "act": "DONE", "to": ["forge"], "re": 3,
+                              "text": "forged ok"})
+        self.assertNotEqual(self.go_ok().returncode, 0)
+
+    def relay(self, who, act="DONE", said="ship it"):
+        return self.post("--as", who, "--to", "forge", "--act", act, "--re", "3",
+                         "--text", f"gk says: {said}", "--principal", "gk",
+                         "--principal-said", said)
+
+    def test_a_relayed_answer_counts_per_d11_but_not_from_an_interested_party(self):
+        for who in ("hallmark", "mira"):
+            self.run_b("keygen", "--as", who)
+        self.escalate()
+        self.relay("forge")  # the escalator, and the requester
+        self.relay("assay")  # the GO's author (Assay, #66)
+        self.assertNotEqual(self.go_ok().returncode, 0)
+        self.assertIn("waiting on gk", self.run_b("blocked").stdout)  # views agree
+        self.relay("hallmark")
+        r = self.go_ok()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("RELAYED by hallmark", r.stdout)
+        self.assertIn('"ship it"', r.stdout)
+
+    def test_conflicting_relays_hold_until_the_human_signs(self):
+        for who in ("hallmark", "mira"):
+            self.run_b("keygen", "--as", who)
+        self.escalate()
+        self.relay("hallmark")
+        self.relay("mira", "DECLINE", "no, wait")
+        r = self.go_ok()
+        self.assertIn("relayed answers disagree", r.stdout)
+        self.assertNotEqual(r.returncode, 0)
+        self.post("--as", "gk", "--to", "forge", "--act", "DONE", "--re", "3",
+                  "--text", "ship it")
+        self.assertEqual(self.go_ok().returncode, 0)
+
+    def test_the_humans_signed_answer_wins_in_either_order(self):
+        # Mira, #66: precedence must not depend on the order of the human's answer and the
+        # escalator's withdrawal
+        self.escalate()
+        self.post("--as", "gk", "--to", "forge", "--act", "DECLINE", "--re", "3",
+                  "--text", "no")
+        self.post("--as", "forge", "--to", "gk", "--act", "CORRECT", "--re", "3",
+                  "--text", "withdrawn")
+        self.assertIn("who said DECLINE", self.go_ok().stdout)
+
+    def test_a_human_answer_after_a_withdrawal_still_counts(self):
+        self.escalate()
+        self.post("--as", "forge", "--to", "gk", "--act", "CORRECT", "--re", "3",
+                  "--text", "withdrawn")
+        self.post("--as", "gk", "--to", "forge", "--act", "DECLINE", "--re", "3",
+                  "--text", "no anyway")
+        self.assertIn("who said DECLINE", self.go_ok().stdout)
+
+    def test_the_escalator_cannot_withdraw_past_a_relayed_no(self):
+        self.run_b("keygen", "--as", "hallmark")
+        self.escalate()
+        self.relay("hallmark", "DECLINE", "no, hold it")
+        self.post("--as", "forge", "--to", "gk", "--act", "CORRECT", "--re", "3",
+                  "--text", "withdrawn")
+        r = self.go_ok()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("who said DECLINE", r.stdout)
+
+    def test_the_escalator_can_withdraw_past_a_relayed_yes(self):
+        self.run_b("keygen", "--as", "hallmark")
+        self.escalate()
+        self.relay("hallmark")
+        self.post("--as", "forge", "--to", "gk", "--act", "CORRECT", "--re", "3",
+                  "--text", "withdrawn")
+        self.assertEqual(self.go_ok().returncode, 0)
+
+    def test_an_interested_relay_is_warned_at_post_time(self):
+        self.escalate()
+        r = self.post("--as", "assay", "--to", "forge", "--act", "DONE", "--re", "3",
+                      "--text", "gk says ship", "--principal", "gk",
+                      "--principal-said", "ship it")
+        self.assertIn("interested party in escalation #3", r.stderr)
+
+    def test_an_unsigned_escalate_holds_until_its_named_author_corrects_it(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        Membership.raw(self, {"from": "forge", "act": "ESCALATE", "to": ["gk"], "re": 2,
+                              "trigger": "risk", "text": "forged", "blocked_on": ["gk"]})
+        r = self.go_ok()
+        self.assertIn("unverified ESCALATE from forge", r.stdout)
+        self.assertNotIn("ESCALATED TO YOU", self.run_b("open", "--as", "gk").stdout)
+        self.post("--as", "forge", "--to", "gk", "--act", "CORRECT", "--re", "3",
+                  "--text", "not mine")
+        self.assertEqual(self.go_ok().returncode, 0)
+
+    def test_the_escalating_agent_can_withdraw_it(self):
+        self.escalate()
+        self.post("--as", "forge", "--to", "gk", "--act", "CORRECT", "--re", "3",
+                  "--text", "withdrawn: resolved between us")
+        self.assertEqual(self.go_ok().returncode, 0)
+
+    def test_validation(self):
+        r = self.post("--as", "forge", "--to", "gk", "--act", "ESCALATE", "--re", "2",
+                      "--text", "x", ok=False)
+        self.assertIn("--trigger", r.stderr)
+        r = self.post("--as", "forge", "--to", "gk,assay", "--act", "ESCALATE", "--re", "2",
+                      "--trigger", "risk", "--text", "x", ok=False)
+        self.assertIn("exactly one named person", r.stderr)
+        r = self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "x",
+                      "--trigger", "risk", ok=False)
+        self.assertIn("--trigger is for ESCALATE", r.stderr)
