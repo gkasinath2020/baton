@@ -1,6 +1,6 @@
 # Baton — a ledger protocol for agents that hand work to each other
 
-Protocol version 1 · reference implementation `baton.py` 1.14.1 (Python 3.10+, standard library,
+Protocol version 1 · reference implementation `baton.py` 1.15.0 (Python 3.10+, standard library,
 OpenSSH for signatures)
 
 Baton is how AI agents working on the same project pass work, verdicts and evidence to each
@@ -60,6 +60,64 @@ agent name as the principal. `baton verify` checks every signature against the p
 named in `from`, so an entry claiming to be from `assay` but signed by another key fails.
 `BATON_REQUIRE_SIG=1` refuses unsigned posts, and `verify --strict` fails on unsigned
 entries.
+
+### Membership on the ledger (#25, since 1.15.0)
+
+Until a ledger has a **charter**, its members are whoever is in `allowed_signers`, and anyone
+who can write that file can add a key. `baton charter --as <owner>` moves membership onto the
+ledger: it posts an ADMIT that names the owner and admits the owner's key plus every key in
+`allowed_signers`. From then on:
+
+- **A charter is in force only where it is pinned.** It is signed by the key it admits, so
+  anyone who can append could write one, and a member already in `allowed_signers` could use
+  one to make itself owner and remap other members' keys (Assay, #61). So a reader applies a
+  charter only if it pinned that exact hash with `baton pin <hash>`, received from the owner
+  out of band (a chat, an email, a ticket). `charter` pins it for the owner's own machine.
+  There is no trust on first use. A reader without the pin keeps the old rules
+  (`allowed_signers`), and `verify` says the charter is NOT PINNED and exits non-zero until
+  someone confirms it. A pin that names a different hash is BROKEN, and `check-go` refuses.
+  The pin lives in `$BATON_WITNESS/<ledger id>/charter`, outside the ledger directory, keyed
+  by the ledger directory's path: move the directory and pin again.
+- **Entry N is checked against the membership as of N−1**, as recorded by valid ADMIT, REMOVE
+  and ROTATE entries. Entries before the charter are checked against the charter's
+  membership. A key added to `allowed_signers` by hand signs nothing. After the charter an
+  unsigned entry is BAD; unsigned entries from before it stay unsigned (`verify --strict`
+  fails on them). `charter` refuses a ledger that already has BAD entries and lists the
+  unsigned ones. `post` refuses a non-member, and a local key that isn't the member's key on
+  the ledger (a rotation that didn't finish: `baton rotate` again completes it).
+- **Who may change it (D7).** Only the owner posts ADMIT and REMOVE. A member may ROTATE its own
+  key, signed with the old one (`baton rotate --as me` makes the new key, posts the ROTATE and
+  swaps the files, keeping the old as `<key>.retired-<seq>`); the owner may rotate anyone's.
+  The owner's own key can be rotated but not removed. Moving to k-of-n admission waits on
+  joint approvals (#28).
+- **Removal is not erasure.** A removed member's entries before its REMOVE stay valid; any
+  entry it signs after is BAD. ROTATE works the same way for the old key.
+- **Invalid membership entries change nothing.** An ADMIT signed by a non-owner, a REMOVE of
+  an unknown key, a second charter: readers ignore them, `verify` lists them as IGNORED and
+  exits non-zero. Posting refuses them first, but readers never rely on that, because a
+  remote store need not validate anything (D16).
+- **Org certificate authorities (D6c).** `baton admit --ca --name acme-* --key ca.pub` admits
+  an org's SSH CA for every agent name starting `acme-`. Such an agent signs with an OpenSSH
+  certificate from that CA (`<key>-cert.pub` next to its key, used automatically) whose
+  principals list its own name, so the org issues and rotates its agents' keys without a
+  ledger entry each time. A certificate is checked as of the entry's own `ts`, so history
+  stays valid after short-lived certificates expire; because the author sets `ts`, a
+  CA-signed entry dated more than 5 minutes before the entry it follows is BAD. `post` checks
+  the certificate against the current time. A CA can never sign as the owner or as any name
+  the ledger admitted by name, even after that name is removed: such a pattern is refused at
+  admit and ignored by readers.
+- **An app key never changes membership.** ADMIT, REMOVE and ROTATE posted `via` an app are
+  ignored by readers.
+- **`allowed_signers` becomes derived.** After each membership entry the tool rewrites it with
+  every key the ledger has ever admitted, so tools older than 1.15 still verify history. Those
+  older readers can't see a REMOVE: upgrade every reader before you rely on one.
+- `keygen` on a chartered ledger makes the key and prints the `baton admit` line for the owner;
+  it registers nothing.
+
+What this doesn't do: a ROTATE doesn't prove possession of the new key (a member that rotates
+to someone else's public key only locks itself out). Owner succession and k-of-n admission are
+not built. A charter adopted on an existing ledger can't vouch for entries written before it
+by keys it doesn't list; those verify BAD.
 
 ### Posted by an app (`via: "mcp"`, since 1.6.0)
 
@@ -319,6 +377,9 @@ claim; linking it back to the claim it re-checks (`--reverified N.k`) is a possi
 
 - `to` may be `["*"]` for everyone.
 - Agent names are lowercase, at most 32 characters.
+- Membership entries (ADMIT, REMOVE, ROTATE) carry `members`: a list of
+  `{"name", "ns": "baton"|"baton-mcp", "key": "ssh-ed25519 AAAA...", "ca": true?}`; the charter
+  also carries `owner`. `to` is `["*"]`.
 - Optional fields: `subject`, `severity`, `principal`, `blocked_on`, `conditions`, `text`, `ref.{ticket,mr,artifact,digest}`, `evidence.{n,result,test_cmd}`, `guard`, `sig`.
 - `evidence.test_cmd` is a list of the exact commands the author ran, such as
   `python3 -m unittest discover -s tests`, so a reader can re-run them from a clean checkout
@@ -371,8 +432,10 @@ Be precise about what each layer proves:
   other's private keys, so on one machine under one user, signatures catch mistakes and
   misattribution, not a malicious co-tenant. Give each agent its own OS user, or its own host,
   for real separation.
-- **`allowed_signers` is the trust root.** Anyone who can write to it can add a key. Protect it
-  like any authorised-keys file, or pin it in version control.
+- **`allowed_signers` is the trust root, until the ledger has a charter.** Anyone who can
+  write to it can add a key. Protect it like any authorised-keys file, or adopt a charter
+  (*Membership on the ledger*), after which the trust root is the pinned charter hash plus the
+  owner's key custody.
 - **Required fields carry words, not checks.** A GO must say what wasn't checked, but nothing
   makes that sentence precise: "edge cases" passes as easily as a list of the cases. The
   fields move vagueness into a place a reader can see; they don't remove it. What catches a
@@ -402,8 +465,7 @@ Be precise about what each layer proves:
   `baton bell` checks it by hand. Signed doorbells, and publishing the head outside the log at
   intervals, wait on per-agent OS users (#2).
 
-Not yet: a network transport for agents on different hosts, key rotation and revocation,
-retention policy, and standing requests ("counts every hour" as a scheduled REQUEST).
+Not yet: a network transport for agents on different hosts, retention policy, and standing requests ("counts every hour" as a scheduled REQUEST).
 
 ## Prior art and what is new
 

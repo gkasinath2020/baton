@@ -1849,3 +1849,451 @@ class Touches(BatonCase):
         out = self.run_b("touches").stdout
         for word in ("ssh-keygen", "BATON_GUARD_URL", "ledger.jsonl", "detections.jsonl"):
             self.assertIn(word, out)
+
+
+class Membership(BatonCase):
+    """#25 (D6c, D7a): membership on the ledger. A charter names the owner; ADMIT, REMOVE
+    and ROTATE change who may sign; readers check entry N against membership as of N-1 and
+    pin the charter hash."""
+
+    def setUp(self):
+        BatonCase.setUp(self)
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        for who in ("gk", "forge", "assay"):
+            self.run_b("keygen", "--as", who)
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "before")
+        self.run_b("charter", "--as", "gk")
+        self.keys = self.env["BATON_KEYS"]
+
+    def raw(self, e, key=None):
+        """Append ``e`` as a writer with file access would: no checks, optionally signed."""
+        es = self.ledger()
+        e = dict({"v": 1, "ts": "2026-12-12T00:00:00Z", "to": ["*"]}, **e)
+        e["seq"], e["prev"] = len(es) + 1, es[-1]["hash"]
+        e["hash"] = self.b.entry_hash(e)
+        if key:
+            m = os.path.join(self.tmp, "m")
+            with open(m, "w") as f:
+                f.write(e["hash"])
+            subprocess.run(["ssh-keygen", "-Y", "sign", "-f", key, "-n", "baton", m],
+                           capture_output=True, check=True)
+            e["sig"] = open(m + ".sig").read()
+            os.remove(m + ".sig")
+        self.write_ledger(es + [e])
+        return e
+
+    def verify(self):
+        return self.run_b("verify", ok=False)
+
+    def test_history_before_the_charter_and_members_after_it_verify(self):
+        self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "after")
+        r = self.verify()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("3 good, 0 BAD", r.stdout)
+        self.assertIn("membership: charter #2", r.stdout)
+        self.assertIn("owner gk", self.run_b("members").stdout)
+
+    def test_a_key_added_to_allowed_signers_by_hand_signs_nothing(self):
+        evil = os.path.join(self.tmp, "evil")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", evil], check=True)
+        with open(os.path.join(self.env["BATON_HOME"], "allowed_signers"), "a") as f:
+            f.write(f'evil namespaces="baton" {open(evil + ".pub").read()}')
+        e = self.raw({"from": "evil", "act": "INFORM", "text": "trust me"}, evil)
+        r = self.verify()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"1 BAD [{e['seq']}]", r.stdout)
+
+    def test_a_removed_key_signs_nothing_after_its_remove_but_history_stands(self):
+        self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "mine")
+        self.run_b("remove", "--as", "gk", "--name", "assay", "--text", "left")
+        r = self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "x", ok=False)
+        self.assertIn("not a member", r.stderr)
+        e = self.raw({"from": "assay", "act": "INFORM", "text": "still here"},
+                     os.path.join(self.keys, "assay"))
+        r = self.verify()
+        self.assertIn(f"1 BAD [{e['seq']}]", r.stdout)  # only the post-REMOVE entry
+
+    def test_only_the_owner_admits_and_a_forged_admit_changes_nothing(self):
+        r = self.run_b("admit", "--as", "forge", "--name", "mira",
+                       "--key", os.path.join(self.keys, "gk.pub"), ok=False)
+        self.assertIn("only the owner (gk)", r.stderr)
+        self.run_b("keygen", "--as", "mira")
+        mpub = open(os.path.join(self.keys, "mira.pub")).read().split()
+        bad = self.raw({"from": "forge", "act": "ADMIT",
+                        "members": [{"name": "mira", "ns": "baton",
+                                     "key": " ".join(mpub[:2])}]},
+                       os.path.join(self.keys, "forge"))
+        e = self.raw({"from": "mira", "act": "INFORM", "text": "in"},
+                     os.path.join(self.keys, "mira"))
+        r = self.verify()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"IGNORED: #{bad['seq']} only the owner (gk)", r.stdout)
+        self.assertIn(f"1 BAD [{e['seq']}]", r.stdout)
+
+    def test_an_unsigned_entry_after_the_charter_is_bad(self):
+        e = self.raw({"from": "forge", "act": "INFORM", "text": "no sig"})
+        r = self.verify()
+        self.assertIn(f"1 BAD [{e['seq']}]", r.stdout)
+        self.assertIn("0 unsigned", r.stdout)
+
+    def test_a_ledger_rewritten_under_a_new_charter_fails_the_pin(self):
+        es = self.ledger()
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other)
+        env = dict(self.env, BATON_HOME=other)
+        subprocess.run([sys.executable, BATON, "charter", "--as", "gk"], env=env,
+                       capture_output=True, check=True)
+        with open(os.path.join(other, "ledger.jsonl")) as f:
+            fake = [json.loads(x) for x in f]
+        self.write_ledger(fake)  # same path, different membership root
+        r = self.verify()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("BROKEN", r.stdout)
+        self.assertIn(es[1]["hash"][:16], r.stdout)
+
+    def test_pin_from_out_of_band_and_mismatch_is_reported(self):
+        h = self.ledger()[1]["hash"]
+        os.remove(os.path.join(self.env["BATON_WITNESS"], os.listdir(
+            self.env["BATON_WITNESS"])[0], "charter"))
+        out = self.run_b("pin", h).stdout
+        self.assertIn("matches charter #2, owner gk", out)
+        out = self.run_b("pin", "a" * 64).stdout
+        self.assertIn("WARNING", out)
+        self.assertNotEqual(self.verify().returncode, 0)
+
+    def test_rotate_swaps_the_key_and_the_old_one_stops_signing(self):
+        old = os.path.join(self.keys, "forge")
+        oldpub = open(old + ".pub").read()
+        self.run_b("rotate", "--as", "forge")
+        self.assertNotEqual(open(old + ".pub").read(), oldpub)
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "new key")
+        retired = [f for f in os.listdir(self.keys) if f.startswith("forge.retired-")
+                   and not f.endswith(".pub")][0]
+        e = self.raw({"from": "forge", "act": "INFORM", "text": "old key"},
+                     os.path.join(self.keys, retired))
+        r = self.verify()
+        self.assertIn(f"1 BAD [{e['seq']}]", r.stdout)
+
+    def test_keygen_after_the_charter_registers_nothing_and_says_how_to_join(self):
+        before = open(os.path.join(self.env["BATON_HOME"], "allowed_signers")).read()
+        out = self.run_b("keygen", "--as", "mira").stdout
+        self.assertIn("baton admit --as gk --name mira", out)
+        self.assertEqual(open(os.path.join(self.env["BATON_HOME"], "allowed_signers")).read(),
+                         before)
+
+    def test_an_org_ca_admits_its_agents_by_certificate(self):
+        ca = os.path.join(self.tmp, "acme-ca")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ca], check=True)
+        self.run_b("admit", "--as", "gk", "--name", "acme-*", "--ca", "--key", ca + ".pub")
+        self.run_b("keygen", "--as", "acme-bot")
+        kp = os.path.join(self.keys, "acme-bot")
+        subprocess.run(["ssh-keygen", "-q", "-s", ca, "-I", "acme-bot", "-n", "acme-bot",
+                        "-V", "+1d", kp + ".pub"], check=True)
+        self.post("--as", "acme-bot", "--to", "forge", "--act", "INFORM", "--text", "hi")
+        self.post("--as", "forge", "--to", "acme-bot", "--act", "INFORM", "--text", "hello")
+        r = self.verify()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        # a cert for another name doesn't let it sign as acme-bot's neighbour
+        self.run_b("keygen", "--as", "acme-x")
+        kx = os.path.join(self.keys, "acme-x")
+        subprocess.run(["ssh-keygen", "-q", "-s", ca, "-I", "acme-y", "-n", "acme-y",
+                        "-V", "+1d", kx + ".pub"], check=True)
+        r = self.post("--as", "acme-x", "--to", "forge", "--act", "INFORM", "--text", "x",
+                      ok=False)
+        self.assertIn("would verify BAD", r.stderr)
+
+    def test_check_go_refuses_a_go_from_a_non_member(self):
+        self.post("--as", "forge", "--to", "assay", "--act", "REQUEST", "--text", "review",
+                  "--sha", SHA)
+        self.run_b("remove", "--as", "gk", "--name", "assay", "--text", "left")
+        e = self.raw({"from": "assay", "act": "GO", "to": ["forge"],
+                      "ref": {"sha": SHA, "pipeline": "1"},
+                      "evidence": {"checked": ["a"], "not_checked": ["b"]}},
+                     os.path.join(self.keys, "assay"))
+        r = self.run_b("check-go", str(e["seq"]), "--sha", SHA, ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not a member", r.stdout + r.stderr)
+
+    def test_older_readers_still_verify_history_via_the_derived_file(self):
+        old = subprocess.run(["git", "-C", ROOT, "show", "v1.14.1:baton.py"],
+                             capture_output=True, text=True)
+        if old.returncode:
+            self.skipTest("no v1.14.1 tag in this checkout")
+        p = os.path.join(self.tmp, "baton_old.py")
+        with open(p, "w") as f:
+            f.write(old.stdout)
+        self.run_b("rotate", "--as", "forge")
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "x")
+        r = subprocess.run([sys.executable, p, "verify"], env=self.env, capture_output=True,
+                           text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_post_refuses_admin_acts(self):
+        r = self.post("--as", "gk", "--to", "*", "--act", "ADMIT", ok=False)
+        self.assertIn("baton admit", r.stderr)
+
+
+class RotateRecovery(BatonCase):
+    """Mira, PR #61 review: a rotation that posted but didn't swap files must be finishable,
+    and posting with a key the ledger no longer has must be refused, not written BAD."""
+
+    def setUp(self):
+        super().setUp()
+        self.run_b("keygen", "--as", "gk")
+        self.run_b("keygen", "--as", "alice")
+        self.run_b("charter", "--as", "gk")
+        self.kp = os.path.join(self.env["BATON_KEYS"], "alice")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", self.kp + ".next"],
+                       check=True)
+        # the ROTATE lands, the swap doesn't (a crash, a full disk)
+        self.run_b("rotate", "--as", "alice", "--key", self.kp + ".next.pub")
+
+    def test_post_with_the_stale_key_is_refused_with_the_way_out(self):
+        r = self.post("--as", "alice", "--to", "gk", "--act", "INFORM", "--text", "x", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("run 'baton rotate --as alice' to finish the swap", r.stderr)
+        self.assertEqual(len(self.ledger()), 2)
+
+    def test_rerunning_rotate_finishes_the_swap_without_a_second_rotate(self):
+        n = len(self.ledger())
+        self.run_b("rotate", "--as", "alice")
+        self.assertEqual(len(self.ledger()), n)
+        self.post("--as", "alice", "--to", "gk", "--act", "INFORM", "--text", "back")
+        r = self.run_b("verify", ok=False)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+
+class CharterUnsignedHistory(BatonCase):
+    """Hallmark, PR #61 review: chartering a ledger with unsigned early history must not make
+    verify fail for good."""
+
+    def test_unsigned_history_stays_unsigned_and_verify_passes(self):
+        self.post("--as", "early", "--to", "*", "--act", "INFORM", "--text", "before keys")
+        self.run_b("keygen", "--as", "gk")
+        r = self.run_b("charter", "--as", "gk")
+        self.assertIn("entries [1] are unsigned", r.stderr)
+        v = self.run_b("verify", ok=False)
+        self.assertEqual(v.returncode, 0, v.stdout)
+        self.assertIn("0 BAD", v.stdout)
+        self.assertIn("1 unsigned [1]", v.stdout)
+        self.assertNotEqual(self.run_b("verify", "--strict", ok=False).returncode, 0)
+
+    def test_an_unpinned_charter_is_not_in_force_and_says_so(self):
+        self.run_b("keygen", "--as", "gk")
+        self.run_b("charter", "--as", "gk")
+        wit = self.env["BATON_WITNESS"]
+        for d in os.listdir(wit):
+            p = os.path.join(wit, d, "charter")
+            if os.path.exists(p):
+                os.remove(p)
+        r = self.run_b("verify", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("NOT PINNED", r.stdout)  # no trust on first use (Assay, #61)
+        self.assertFalse(any(os.path.exists(os.path.join(wit, d, "charter"))
+                             for d in os.listdir(wit)))
+
+
+class CaCannotImpersonate(BatonCase):
+    """Forge, PR #61 review: an org CA must never sign as the owner or any name admitted
+    explicitly, and an app key must never change membership."""
+
+    raw = Membership.raw
+
+    def setUp(self):
+        Membership.setUp(self)
+        self.ca = os.path.join(self.tmp, "acme-ca")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", self.ca],
+                       check=True, stdin=subprocess.DEVNULL)
+
+    def cert(self, keyfile, principal):
+        subprocess.run(["ssh-keygen", "-q", "-s", self.ca, "-I", principal, "-n", principal,
+                        "-V", "+1d", keyfile + ".pub"], check=True)
+
+    def test_a_ca_pattern_covering_the_owner_is_refused(self):
+        key = " ".join(open(self.ca + ".pub").read().split()[:2])
+        e = {"from": "acme-lead", "act": "ADMIT",
+             "members": [{"name": "acme-*", "ns": "baton", "ca": True, "key": key}]}
+        new, why = self.b.apply_admin({}, e, "acme-lead")
+        self.assertIsNone(new)
+        self.assertIn("would cover acme-lead", why)
+
+    def test_a_ca_cert_for_the_owners_name_signs_nothing(self):
+        self.run_b("admit", "--as", "gk", "--name", "acme-*", "--ca", "--key", self.ca + ".pub")
+        evil = os.path.join(self.tmp, "evil")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", evil], check=True)
+        self.cert(evil, "gk")  # the CA issues itself an owner certificate
+        mpub = open(evil + ".pub").read().split()
+        bad = self.raw({"from": "gk", "act": "ADMIT", "members": [
+            {"name": "eve", "ns": "baton", "key": " ".join(mpub[:2])}]}, evil + "-cert.pub")
+        out = self.run_b("verify", ok=False).stdout
+        self.assertIn(f"IGNORED: #{bad['seq']}", out)
+        self.assertNotIn("eve", self.run_b("members").stdout)
+
+    def test_a_ca_cert_for_an_explicit_member_signs_nothing(self):
+        self.run_b("admit", "--as", "gk", "--name", "acme-*", "--ca", "--key", self.ca + ".pub")
+        self.run_b("keygen", "--as", "acme-bob")
+        self.run_b("admit", "--as", "gk", "--name", "acme-bob",
+                   "--key", os.path.join(self.keys, "acme-bob.pub"))
+        evil = os.path.join(self.tmp, "evil")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", evil], check=True)
+        self.cert(evil, "acme-bob")
+        e = self.raw({"from": "acme-bob", "act": "INFORM", "text": "not bob"}, evil + "-cert.pub")
+        self.assertIn(f"1 BAD [{e['seq']}]", self.run_b("verify", ok=False).stdout)
+
+    def test_a_removed_name_never_falls_to_a_ca(self):
+        self.run_b("keygen", "--as", "acme-old")
+        self.run_b("admit", "--as", "gk", "--name", "acme-old",
+                   "--key", os.path.join(self.keys, "acme-old.pub"))
+        self.run_b("remove", "--as", "gk", "--name", "acme-old", "--text", "gone")
+        r = self.run_b("admit", "--as", "gk", "--name", "acme-*", "--ca", "--key",
+                       self.ca + ".pub", ok=False)
+        self.assertIn("would cover acme-old", r.stderr)
+
+    def test_an_app_key_never_changes_membership(self):
+        self.run_b("keygen", "--as", "gk", "--mcp")
+        self.run_b("admit", "--as", "gk", "--name", "gk", "--mcp",
+                   "--key", os.path.join(self.keys, "gk.mcp.pub"))
+        self.run_b("keygen", "--as", "mallory")
+        mpub = open(os.path.join(self.keys, "mallory.pub")).read().split()
+        es = self.ledger()
+        e = {"v": 1, "ts": "2026-12-12T00:00:00Z", "to": ["*"], "from": "gk", "act": "ADMIT",
+             "via": "mcp", "members": [{"name": "mallory", "ns": "baton",
+                                         "key": " ".join(mpub[:2])}],
+             "seq": len(es) + 1, "prev": es[-1]["hash"]}
+        e["hash"] = self.b.entry_hash(e)
+        m = os.path.join(self.tmp, "m")
+        with open(m, "w") as f:
+            f.write(e["hash"])
+        subprocess.run(["ssh-keygen", "-Y", "sign", "-f", os.path.join(self.keys, "gk.mcp"),
+                        "-n", "baton-mcp", m], capture_output=True, check=True)
+        e["sig"] = open(m + ".sig").read()
+        self.write_ledger(es + [e])
+        out = self.run_b("verify", ok=False).stdout
+        self.assertIn(f"IGNORED: #{e['seq']} posted by an app", out)
+        self.assertNotIn("mallory", self.run_b("members").stdout)
+
+
+class GateDryRun(CaCannotImpersonate):
+    """Mercator, PR #61 review: a post that would verify BAD is refused before writing."""
+
+    def test_a_cert_for_another_name_is_refused_at_post(self):
+        self.run_b("admit", "--as", "gk", "--name", "acme-*", "--ca", "--key", self.ca + ".pub")
+        self.run_b("keygen", "--as", "acme-bot")
+        self.cert(os.path.join(self.keys, "acme-bot"), "acme-other")
+        n = len(self.ledger())
+        r = self.post("--as", "acme-bot", "--to", "forge", "--act", "INFORM", "--text", "x",
+                      ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("would verify BAD", r.stderr)
+        self.assertEqual(len(self.ledger()), n)
+
+
+class CharterAnchor(BatonCase):
+    """Assay, PR #61 review: a charter appended by someone who can only append (not edit
+    allowed_signers) must not take over the ledger, and check-go must not trust it."""
+
+    def test_an_appended_charter_from_outside_the_old_root_changes_nothing(self):
+        self.run_b("keygen", "--as", "forge")
+        self.run_b("keygen", "--as", "assay")
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "real")
+        # the attacker can append but not edit allowed_signers: a raw charter for its own
+        # keys, then a GO "from assay" signed with a key the attacker made
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        keys = {}
+        for who in ("mallory", "fake-assay"):
+            p = os.path.join(self.tmp, who)
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", p],
+                           check=True, stdin=subprocess.DEVNULL)
+            keys[who] = (p, " ".join(open(p + ".pub").read().split()[:2]))
+        Membership.raw(self, {"from": "mallory", "act": "ADMIT", "owner": "mallory", "members": [
+            {"name": "mallory", "ns": "baton", "key": keys["mallory"][1]},
+            {"name": "assay", "ns": "baton", "key": keys["fake-assay"][1]}]},
+            keys["mallory"][0])
+        Membership.raw(self, {"from": "assay", "act": "GO", "to": ["forge"],
+                              "ref": {"sha": SHA, "pipeline": "1"},
+                              "evidence": {"checked": ["a"], "not_checked": ["b"]}},
+                       keys["fake-assay"][0])
+        go = self.ledger()[-1]["seq"]
+        r = self.run_b("check-go", str(go), "--sha", SHA, "--from", "assay", ok=False)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        v = self.run_b("verify", ok=False)
+        self.assertNotEqual(v.returncode, 0)
+        self.assertIn("NOT PINNED", v.stdout)
+        wit = self.env["BATON_WITNESS"]
+        pins = [os.path.join(wit, d, "charter") for d in os.listdir(wit)] if os.path.isdir(wit) else []
+        self.assertFalse(any(os.path.exists(p) for p in pins))
+        # the real members can still post
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "still mine")
+
+    def test_a_second_charter_is_ignored_by_readers(self):
+        self.run_b("keygen", "--as", "gk")
+        self.run_b("charter", "--as", "gk")
+        sys.path.insert(0, ROOT)
+        import baton
+        st = {("gk", "baton"): {"key": "x", "ca": False}}
+        e = {"from": "gk", "act": "ADMIT", "owner": "gk",
+             "members": [{"name": "z", "ns": "baton",
+                          "key": open(os.path.join(self.env["BATON_KEYS"], "gk.pub")).read()}]}
+        self.assertIn("already has a charter", baton.apply_admin(st, e, "gk")[1])
+
+
+class CertExpiry(BatonCase):
+    """Assay, PR #61 review: an entry signed while its certificate was valid stays good
+    after the certificate expires (verify-time = the entry's ts)."""
+
+    def test_verify_time_keeps_history_valid(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        ca, k = os.path.join(self.tmp, "ca"), os.path.join(self.tmp, "acme-bot")
+        for f in (ca, k):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f],
+                           check=True, stdin=subprocess.DEVNULL)
+        subprocess.run(["ssh-keygen", "-q", "-s", ca, "-I", "acme-bot", "-n", "acme-bot",
+                        "-V", "20200101:20200201", k + ".pub"], check=True,
+                       stdin=subprocess.DEVNULL)
+        m = os.path.join(self.tmp, "m")
+        with open(m, "w") as f:
+            f.write("h")
+        subprocess.run(["ssh-keygen", "-Y", "sign", "-f", k + "-cert.pub", "-n", "baton", m],
+                       capture_output=True, check=True, stdin=subprocess.DEVNULL)
+        signers = os.path.join(self.tmp, "as")
+        with open(signers, "w") as f:
+            f.write('acme-* cert-authority,namespaces="baton" '
+                    + " ".join(open(ca + ".pub").read().split()[:2]) + "\n")
+        e = {"from": "acme-bot", "hash": "h", "sig": open(m + ".sig").read()}
+        self.assertFalse(baton.check_sig(e, signers))
+        self.assertTrue(baton.check_sig(e, signers, verify_time="20200115120000Z"))
+
+
+class MemberCharterRemap(BatonCase):
+    """Assay, PR #61 re-review: a real member appends a raw charter (signed with its real
+    key) that maps another member's name to a key it holds, then a GO as that member.
+    Without the reader's pin the charter changes nothing."""
+
+    def test_a_members_raw_charter_cannot_remap_another_member(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        self.run_b("keygen", "--as", "alice")
+        self.run_b("keygen", "--as", "bob")
+        self.post("--as", "bob", "--to", "alice", "--act", "INFORM", "--text", "genuine")
+        keys = self.env["BATON_KEYS"]
+        fake = os.path.join(self.tmp, "fake-bob")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", fake],
+                       check=True, stdin=subprocess.DEVNULL)
+        pub = lambda p: " ".join(open(p + ".pub").read().split()[:2])
+        Membership.raw(self, {"from": "alice", "act": "ADMIT", "owner": "alice", "members": [
+            {"name": "alice", "ns": "baton", "key": pub(os.path.join(keys, "alice"))},
+            {"name": "bob", "ns": "baton", "key": pub(fake)}]}, os.path.join(keys, "alice"))
+        go = Membership.raw(self, {"from": "bob", "act": "GO", "to": ["alice"],
+                                   "ref": {"sha": SHA, "pipeline": "1"},
+                                   "evidence": {"checked": ["a"], "not_checked": ["b"]}}, fake)
+        r = self.run_b("check-go", str(go["seq"]), "--sha", SHA, "--from", "bob", ok=False)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        v = self.run_b("verify", ok=False)
+        self.assertIn("NOT PINNED", v.stdout)
+        self.assertIn(f"BAD [{go['seq']}]", v.stdout)

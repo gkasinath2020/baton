@@ -265,13 +265,7 @@ def t_verify(who, args, box):
     err = baton.verify_chain(entries)
     if err:
         raise ToolError("BROKEN: " + err)
-    bad, unsigned = [], []
-    for e in entries:
-        ok = baton.check_sig(e)
-        if ok is None:
-            unsigned.append(e["seq"])
-        elif not ok:
-            bad.append(e["seq"])
+    bad, unsigned, _v = baton.signature_report(entries)
     selfgo = [e["seq"] for e in entries if baton.self_approval(e, entries[: e["seq"] - 1])]
     lines = [f"chain: intact ({len(entries)} entries)",
              f"signatures: {len(entries) - len(bad) - len(unsigned)} good, "
@@ -307,6 +301,7 @@ def t_post(who, args, box):
         e["evidence"] = ev
     baton.check_recipients(to, entries)   # #47; apps get no --allow-unregistered
     baton.validate(e, entries)
+    baton.membership_gate(e, entries)
     e = baton.append(e)
     return box(e, baton.superseded(entries), entries=entries) + f"\n\ndoorbell: {baton.doorbell(e)}"
 

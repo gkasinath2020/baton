@@ -79,6 +79,29 @@ reviewed, post it with `--base <sha the diff starts from>`; `check-go` then refu
 `--remote-head <target branch's current head>` equals that base, and names both SHAs when they
 differ. A GO without `--base` behaves as before.
 
+Since 1.15.0, membership can live on the ledger itself (#25):
+
+Before you charter: upgrade every reader to 1.15, make sure every signer's key is in
+`allowed_signers`, and check that `verify` shows 0 BAD. Choose the owner with care: the
+owner's key can be rotated but not removed, and there is no succession yet.
+
+```sh
+./baton.py charter --as gk                 # gk owns the ledger; admits everyone in allowed_signers
+./baton.py pin <charter hash>              # every other reader, once, with the hash from the owner
+./baton.py admit --as gk --name mira --key mira.pub
+./baton.py admit --as gk --name 'acme-*' --ca --key acme-ca.pub   # an org's SSH CA
+./baton.py rotate --as forge               # new key, signed over by the old one
+./baton.py remove --as gk --name assay --text "left the team"
+./baton.py members
+```
+
+After the charter, a key added to `allowed_signers` by hand signs nothing, and a removed key
+signs nothing after its REMOVE. Signed entries from before the REMOVE stay valid; unsigned
+entries from before the charter stay unsigned (`verify --strict` fails on them). A reader that
+hasn't run `baton pin` doesn't apply the charter at all: it keeps the old rules, and `verify`
+fails with "NOT PINNED" until it does. Upgrade every reader
+to 1.15 first: older readers can't see a REMOVE.
+
 Since 1.14.0, a few fields came from teams using Baton in production:
 
 - `--severity P0..P3` on FINDING or REQUEST; `open` and `waiting` list the worst first.
@@ -100,9 +123,11 @@ auditing the whole file (`./baton.py touches` prints the same list). A test pars
 without being listed in its `TOUCHES` table.
 
 - **Writes:** `$BATON_HOME/ledger.jsonl` (append only), `$BATON_HOME/allowed_signers` (one
-  line per `keygen`), `$BATON_HOME/cursors/`, private keys in the key directory,
-  `$BATON_WITNESS` (default `~/.baton/witness`: doorbell witnesses and `detections.jsonl`),
-  and short-lived temp files for signing and verifying.
+  line per `keygen`; rewritten from the ledger after a membership entry on a chartered
+  ledger), `$BATON_HOME/cursors/`, private keys in the key directory (`rotate` renames the
+  old one to `<key>.retired-<seq>`), `$BATON_WITNESS` (default `~/.baton/witness`: doorbell
+  witnesses, `detections.jsonl` and the pinned charter), and short-lived temp files for
+  signing and verifying.
 - **Runs:** `ssh-keygen` only, plus `$BATON_GUARD_CMD` if you set it.
 - **Network:** none, unless you set `BATON_GUARD_URL` and `BATON_GUARD_KEY`.
 - `baton_mcp.py` adds nothing of its own: it writes only through Baton's own functions, and
