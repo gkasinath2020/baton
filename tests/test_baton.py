@@ -2862,3 +2862,142 @@ class RemoteCheckpointJunk(GitRemoteBase):
         out = self.at("assay", "checkpoint", "--as", "assay").stdout
         self.assertIn("cosigned by assay", out)
         self.assertIn("detections recorded", self.at("assay", "verify", ok=False).stdout)
+
+class JointApproval(BatonCase):
+    """#28 (D9, D10): a REQUEST that needs N GOs from named approvers; any approver's NOGO
+    vetoes until that approver posts a GO there or CORRECTs it."""
+
+    def setUp(self):
+        BatonCase.setUp(self)
+        for who in ("forge", "assay", "hallmark", "mira"):
+            self.run_b("keygen", "--as", who)
+        self.post("--as", "forge", "--to", "assay,hallmark,mira", "--act", "REQUEST",
+                  "--text", "release", "--sha", SHA, "--needs", "2",
+                  "--approvers", "assay,hallmark,mira")
+
+    def verdict(self, who, act="GO", sha=SHA, re="1"):
+        extra = (["--checked", "a", "--not-checked", "b"] if act == "GO" else ["--text", "no"])
+        return self.post("--as", who, "--to", "forge", "--act", act, "--re", re, "--sha", sha,
+                         "--pipeline", "1", *extra)
+
+    def check(self):
+        return self.run_b("check-go", "--request", "1", "--sha", SHA, ok=False)
+
+    def test_needs_n_distinct_valid_gos(self):
+        self.verdict("assay")
+        r = self.check()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("has 1 valid", r.stdout)
+        self.verdict("assay")  # the same approver twice still counts once
+        self.assertNotEqual(self.check().returncode, 0)
+        self.verdict("hallmark")
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("2 valid GOs", r.stdout)
+
+    def test_a_nogo_vetoes_until_its_author_goes_or_corrects(self):
+        self.verdict("assay")
+        self.verdict("hallmark")
+        self.verdict("mira", "NOGO")
+        r = self.check()
+        self.assertIn("vetoed", r.stdout)
+        self.assertNotEqual(r.returncode, 0)
+        self.post("--as", "mira", "--to", "forge", "--act", "CORRECT", "--re", "4",
+                  "--text", "withdrawn: I misread the diff")
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_a_nogo_lifted_by_its_authors_go(self):
+        self.verdict("assay", "NOGO")
+        self.verdict("hallmark")
+        self.assertIn("vetoed", self.check().stdout)
+        self.verdict("assay")
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_gos_from_non_approvers_or_on_another_sha_dont_count(self):
+        self.run_b("keygen", "--as", "eve")
+        self.verdict("eve")
+        self.verdict("assay", sha="1" * 40)
+        self.verdict("hallmark")
+        r = self.check()
+        self.assertIn("has 1 valid", r.stdout)
+
+    def test_a_single_go_in_a_joint_approval_is_not_enough_on_its_own(self):
+        self.verdict("assay")
+        r = self.run_b("check-go", "2", "--sha", SHA, ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--request 1", r.stdout)
+
+    def test_validation(self):
+        r = self.post("--as", "forge", "--to", "assay", "--act", "REQUEST", "--text", "x",
+                      "--sha", SHA, "--needs", "3", "--approvers", "assay,mira", ok=False)
+        self.assertIn("--needs must be 1..2", r.stderr)
+        r = self.post("--as", "forge", "--to", "assay", "--act", "REQUEST", "--text", "x",
+                      "--sha", SHA, "--needs", "1", "--approvers", "forge,assay", ok=False)
+        self.assertIn("can't be one of its own approvers", r.stderr)
+
+    def test_the_request_stays_open_until_enough_approve(self):
+        self.verdict("assay")
+        self.assertIn("release", self.run_b("open", "--as", "hallmark").stdout)
+        self.verdict("hallmark")
+        self.assertNotIn("release", self.run_b("open", "--as", "mira").stdout)
+
+
+class JointApprovalBypass(BatonCase):
+    """Assay, #65: forged or unsigned verdicts and someone else's CORRECT can't move a veto."""
+
+    setUp = JointApproval.setUp
+    verdict = JointApproval.verdict
+    check = JointApproval.check
+
+    def raw(self, e, key=None):
+        return Membership.raw(self, e, key)
+
+    def test_an_unsigned_go_does_not_lift_a_veto(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        self.verdict("mira", "NOGO")
+        self.raw({"from": "mira", "act": "GO", "to": ["forge"], "re": 1,
+                  "ref": {"sha": SHA, "pipeline": "1"},
+                  "evidence": {"checked": ["a"], "not_checked": ["b"]}})
+        self.verdict("assay")
+        self.verdict("hallmark")
+        r = self.check()
+        self.assertIn("vetoed", r.stdout)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_an_unsigned_nogo_holds_the_approval_until_settled(self):
+        # Mira, #65: it can't veto (a forger could), but it can't vanish either
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        self.verdict("assay")
+        self.verdict("hallmark")
+        self.raw({"from": "mira", "act": "NOGO", "to": ["forge"], "re": 1, "text": "unsigned",
+                  "ref": {"sha": SHA, "pipeline": "1"}})
+        r = self.check()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("unverified NOGO from mira", r.stdout)
+        self.assertNotIn("vetoed", r.stdout)
+        self.verdict("mira")  # mira signs a GO: settled
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_a_go_its_author_corrected_does_not_count(self):
+        self.verdict("assay")
+        self.verdict("hallmark")
+        go = self.ledger()[-1]["seq"]
+        self.post("--as", "hallmark", "--to", "forge", "--act", "CORRECT", "--re", str(go),
+                  "--text", "withdrawn: missed a failing test")
+        r = self.check()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("has 1 valid", r.stdout)
+
+    def test_only_the_nogo_author_can_correct_it_away(self):
+        self.verdict("assay")
+        self.verdict("hallmark")
+        self.verdict("mira", "NOGO")
+        nogo = self.ledger()[-1]["seq"]
+        for who in ("hallmark", "forge"):
+            self.post("--as", who, "--to", "mira", "--act", "CORRECT", "--re", str(nogo),
+                      "--text", "overruling mira")
+            self.assertIn("vetoed", self.check().stdout, who)
