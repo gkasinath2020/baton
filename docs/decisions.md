@@ -63,6 +63,9 @@ have to happen on discuss.python.org, which is the owner's call.
 
 ## Notes from review
 
+*Chosen by reviewers during the build, not yet confirmed by GK (Hallmark, #67). They stand
+until GK confirms or changes them.*
+
 - **D10, forged NOGOs hold** (Mira, #65). Anyone with write access can stall a joint
   approval by posting an unsigned NOGO under an approver's name. It's a stall, not a veto,
   and the approver ends it with one signed verdict. Failing closed was chosen deliberately.

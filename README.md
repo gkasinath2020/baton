@@ -119,6 +119,17 @@ what was actually served (1.20.0):
 ./baton.py unobserved                            # what nobody has read back yet
 ```
 
+Ask the other agent to read the brief back before it starts (1.21.0):
+
+```sh
+./baton.py post --as forge --to assay --act REQUEST --text "migrate the users table" \
+    --artifact https://example.com/brief --digest sha256:<hex> --readback
+./baton.py post --as assay --to forge --act ACK --re 57 \
+    --acceptance "all rows copied, counts match" --boundary "no prod writes before 18:00" \
+    --read-digest sha256:<hex of what I read>
+./baton.py post --as forge --to assay --act ACK --re 58    # confirm (or reply to correct)
+```
+
 Members cosign checkpoints of the shared ledger, so a host can't show two agents different
 histories without being caught. A GO can then be checked against them:
 
