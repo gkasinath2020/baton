@@ -3363,6 +3363,12 @@ class ReadBack(BatonCase):
         self.assertIn("UNVERIFIED reply in forge's name, not counted: #4", st)
         self.assertNotIn("confirmed by", st)
 
+    def test_a_correct_of_the_read_back_is_a_correction(self):
+        self.readback(self.D1)
+        self.post("--as", "forge", "--to", "assay", "--act", "CORRECT", "--re", "2",
+                  "--text", "boundary is 20:00")
+        self.assertIn("CORRECTED by forge in #3", self.status())
+
     def test_a_withdrawn_confirmation_does_not_count(self):
         self.readback(self.D1)
         self.post("--as", "forge", "--to", "assay", "--act", "ACK", "--re", "2")

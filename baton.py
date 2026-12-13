@@ -1837,8 +1837,10 @@ def readback_status(req, entries):
             bits.append(f"READ A DIFFERENT VERSION: {got}, but the REQUEST pins {want}")
         elif want and not got:
             bits.append("no digest given for the referenced artifact")
+        # a CORRECT --re the read-back is a correction (Assay, #68); a CORRECT of the
+        # requester's own reply withdraws that reply (``withdrawn``)
         mine = [e for e in entries if e.get("re") == rb["seq"] and e["from"] == req["from"]
-                and e["seq"] not in junk and e["act"] != "CORRECT"]
+                and e["seq"] not in junk]
         signed = [e for e in mine if v.check(e) is True and e["seq"] not in withdrawn]
         unverified = [e for e in mine if v.check(e) is not True]
         if not signed and rb["readback"].get("could_not_read"):  # Hallmark, #68
