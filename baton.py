@@ -1841,7 +1841,10 @@ def readback_status(req, entries):
                 and e["seq"] not in junk and e["act"] != "CORRECT"]
         signed = [e for e in mine if v.check(e) is True and e["seq"] not in withdrawn]
         unverified = [e for e in mine if v.check(e) is not True]
-        if not signed:
+        if not signed and rb["readback"].get("could_not_read"):  # Hallmark, #68
+            bits.append(f"awaiting {req['from']}: fix access or point to a copy (reply to "
+                        f"#{rb['seq']})")
+        elif not signed:
             bits.append(f"awaiting {req['from']}'s confirmation (ACK --re {rb['seq']}) or "
                         "correction")
         elif signed[-1]["act"] == "ACK":

@@ -3346,6 +3346,7 @@ class ReadBack(BatonCase):
                   "--could-not-read", "404 from the brief URL")
         st = self.status()
         self.assertIn("assay COULD NOT READ https://example.com/brief (#2): 404", st)
+        self.assertIn("awaiting forge: fix access or point to a copy (reply to #2)", st)
         self.assertIn("COULD NOT READ", self.run_b("open", "--as", "assay").stdout)
 
     def test_an_unsigned_confirmation_is_unverified_not_confirmed(self):
