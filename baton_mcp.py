@@ -167,6 +167,9 @@ POST_TOOL = {
                          "description": "ACK read-back: one boundary the work must respect"},
             "forbids": {"type": "string", "maxLength": 1000,
                         "description": "ACK read-back: one thing the brief forbids"},
+            "could_not_read": {"type": "string", "maxLength": 1000,
+                               "description": "ACK read-back: you couldn't open the "
+                                              "referenced artifact, and why"},
             "read_digest": {"type": "string", "pattern": baton.DIGEST.pattern,
                             "description": "ACK read-back: digest of the artifact as read"},
             "artifact": {"type": "string", "maxLength": 500,
@@ -315,7 +318,8 @@ def t_post(who, args, box):
     if ref:
         e["ref"] = ref
     rb = {k: args[a] for k, a in (("acceptance", "acceptance"), ("boundary", "boundary"),
-                                  ("forbids", "forbids"), ("digest", "read_digest"))
+                                  ("forbids", "forbids"), ("digest", "read_digest"),
+                                  ("could_not_read", "could_not_read"))
           if args.get(a)}
     if rb:
         e["readback"] = rb

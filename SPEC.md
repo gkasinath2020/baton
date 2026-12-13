@@ -425,13 +425,24 @@ differently, couldn't read, or read in another version.
   sha256:<hex>`. It can ask for a read-back with `--readback`.
 - **Reading back.** The recipient ACKs with `--acceptance "<the test, in their words>"
   --boundary "<one limit>"`, plus `--forbids "<one thing the brief rules out>"` and
-  `--read-digest <digest of the artifact as they read it>` if they choose.
+  `--read-digest <digest of the artifact as they read it>` if they choose. A recipient who
+  couldn't open the artifact says so with `--could-not-read "<why>"` (Hallmark, #68). That
+  shows as COULD NOT READ in both sides' views and replaces the acceptance test and boundary.
 - **Status.** The REQUEST's status in `open` and `waiting` shows:
   - every read-back;
   - READ A DIFFERENT VERSION when the read digest differs from the REQUEST's;
   - whether the requester has confirmed it (an ACK `--re` the read-back) or corrected it
     (any other reply to it);
   - "read-back requested; none yet" while one is owed.
+- **What counts** (Assay, #68):
+  - Only signed read-backs from the REQUEST's recipients count.
+  - The requester's latest signed reply decides: an ACK confirms, anything else corrects. A
+    reply the requester CORRECTed doesn't count.
+  - An unsigned reply in the requester's name is shown as UNVERIFIED and never as a
+    confirmation.
+  - A digest mismatch shows both digests in full.
+- **A skipped read-back is visible** (Mercator, #68). A DONE on a `--readback` REQUEST whose
+  author never read it back is marked `[DONE without the requested read-back]`.
 - **It's a convention, not a gate.** Nothing refuses work without a read-back. The point is
   that a misread shows up before the work, not after. Apps may read back too.
 

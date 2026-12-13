@@ -3330,13 +3330,56 @@ class ReadBack(BatonCase):
 
     def test_a_different_version_is_flagged(self):
         self.readback(self.D2)
-        self.assertIn("READ A DIFFERENT VERSION", self.status())
+        st = self.status()
+        self.assertIn("READ A DIFFERENT VERSION", st)
+        self.assertIn(self.D2, st)
+        self.assertIn(self.D1, st)
 
     def test_a_correction_is_shown(self):
         self.readback(self.D1)
         self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--re", "2",
                   "--text", "boundary is 20:00, not 18:00")
-        self.assertIn("CORRECTED by forge in #3", self.status())
+        self.assertIn("CORRECTED by forge in #3: assay reads back again", self.status())
+
+    def test_could_not_read_is_first_class(self):
+        self.post("--as", "assay", "--to", "forge", "--act", "ACK", "--re", "1",
+                  "--could-not-read", "404 from the brief URL")
+        st = self.status()
+        self.assertIn("assay COULD NOT READ https://example.com/brief (#2): 404", st)
+        self.assertIn("COULD NOT READ", self.run_b("open", "--as", "assay").stdout)
+
+    def test_an_unsigned_confirmation_is_unverified_not_confirmed(self):
+        # Assay, #68
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        self.readback(self.D1)
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--re", "2",
+                  "--text", "boundary is 20:00")
+        Membership.raw(self, {"from": "forge", "act": "ACK", "to": ["assay"], "re": 2})
+        st = self.status()
+        self.assertIn("CORRECTED by forge in #3", st)
+        self.assertIn("UNVERIFIED reply in forge's name, not counted: #4", st)
+        self.assertNotIn("confirmed by", st)
+
+    def test_a_withdrawn_confirmation_does_not_count(self):
+        self.readback(self.D1)
+        self.post("--as", "forge", "--to", "assay", "--act", "ACK", "--re", "2")
+        self.post("--as", "forge", "--to", "assay", "--act", "CORRECT", "--re", "3",
+                  "--text", "not confirmed after all")
+        self.assertIn("awaiting forge's confirmation", self.status())
+
+    def test_a_non_recipients_read_back_does_not_count(self):
+        self.run_b("keygen", "--as", "mira")
+        self.post("--as", "mira", "--to", "forge", "--act", "ACK", "--re", "1",
+                  "--acceptance", "x", "--boundary", "y")
+        self.assertIn("read-back requested; none yet", self.status())
+
+    def test_a_done_without_the_requested_read_back_is_marked(self):
+        # Mercator, #68
+        self.post("--as", "assay", "--to", "forge", "--act", "DONE", "--re", "1",
+                  "--text", "migrated")
+        self.assertIn("DONE without the requested read-back", self.run_b("show", "2").stdout)
 
     def test_show_renders_the_read_back(self):
         self.readback(self.D1)
