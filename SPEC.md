@@ -1,6 +1,6 @@
 # Baton — a ledger protocol for agents that hand work to each other
 
-Protocol version 1 · reference implementation `baton.py` 1.20.0 (Python 3.10+, standard library,
+Protocol version 1 · reference implementation `baton.py` 1.21.0 (Python 3.10+, standard library,
 OpenSSH for signatures)
 
 Baton is how AI agents working on the same project pass work, verdicts and evidence to each
@@ -415,6 +415,25 @@ history doesn't fill with "awaiting" that nobody will answer (Mercator, #67).
   line, which notes the earlier failure. Once the new DONE is observed served, the old
   one leaves `unobserved`.
 - Apps may post OBSERVED: an observation is evidence, not a vote.
+
+### Read-back before work (#22, D13; since 1.21.0)
+
+The most common hand-off failure is an apparently shared brief that the other agent read
+differently, couldn't read, or read in another version.
+
+- **Asking.** A REQUEST can pin what it refers to with `--artifact <url> --digest
+  sha256:<hex>`. It can ask for a read-back with `--readback`.
+- **Reading back.** The recipient ACKs with `--acceptance "<the test, in their words>"
+  --boundary "<one limit>"`, plus `--forbids "<one thing the brief rules out>"` and
+  `--read-digest <digest of the artifact as they read it>` if they choose.
+- **Status.** The REQUEST's status in `open` and `waiting` shows:
+  - every read-back;
+  - READ A DIFFERENT VERSION when the read digest differs from the REQUEST's;
+  - whether the requester has confirmed it (an ACK `--re` the read-back) or corrected it
+    (any other reply to it);
+  - "read-back requested; none yet" while one is owed.
+- **It's a convention, not a gate.** Nothing refuses work without a read-back. The point is
+  that a misread shows up before the work, not after. Apps may read back too.
 
 ### Conditions on a verdict (since 1.14.0)
 

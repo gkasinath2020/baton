@@ -36,7 +36,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.20.0"
+__version__ = "1.21.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -930,6 +930,20 @@ def validate(e, entries):
             raise BatonError("OBSERVED needs --artifact: the URL or path you actually read back")
     elif "outcome" in e:
         raise BatonError("--outcome is for OBSERVED")
+    rb = e.get("readback")
+    if rb is not None:
+        by = {x["seq"]: x for x in entries}
+        req = by.get(e.get("re"))
+        if act != "ACK" or not req or req["act"] != "REQUEST":
+            raise BatonError("a read-back (--acceptance/--boundary/--forbids) goes on an ACK "
+                             "of a REQUEST (#22)")
+        if not rb.get("acceptance") or not rb.get("boundary"):
+            raise BatonError("a read-back restates the acceptance test (--acceptance) and one "
+                             "boundary (--boundary); --forbids is optional (#22)")
+        if rb.get("digest") and not DIGEST.match(rb["digest"]):
+            raise BatonError("--read-digest must be lowercase sha256:<64 hex> or sha512:<128 hex>")
+    if e.get("wants_readback") and act != "REQUEST":
+        raise BatonError("--readback is for a REQUEST")
     if e.get("external") and not (act == "DONE" and (e.get("ref") or {}).get("artifact")):
         raise BatonError("external is set on a DONE that names an --artifact")
     if e.get("conditions") and act not in VERDICTS:
@@ -1388,6 +1402,12 @@ def render(e, sup=None, brief=False, entries=None):
         lines.append(f"  ESCALATED TO {e['to'][0]}, trigger: {e['trigger']}")
     if e.get("outcome"):
         lines.append(f"  OBSERVED: {e['outcome'].upper()}")
+    if e.get("wants_readback"):
+        lines.append("  READ-BACK REQUESTED before work")
+    for k, label in (("acceptance", "ACCEPTANCE"), ("boundary", "BOUNDARY"),
+                     ("forbids", "FORBIDS"), ("digest", "READ DIGEST")):
+        if (e.get("readback") or {}).get(k):
+            lines.append(f"  {label}: {e['readback'][k]}")
     if e.get("needs"):
         lines.append(f"  NEEDS {e['needs']['n']} GO(s) from: {', '.join(e['needs']['approvers'])}"
                      " (any one's NOGO vetoes)")
@@ -1781,6 +1801,38 @@ def waiting_requests(who, entries):
                         and e["seq"] not in closed], entries)
 
 
+def readback_status(req, entries):
+    """#22 (D13): what the read-backs on a REQUEST say, and whether its requester confirmed
+    them. A requester's ACK --re the read-back confirms; any other reply from them corrects."""
+    out = []
+    want = (req.get("ref") or {}).get("digest")
+    junk = junk_seqs(entries)
+    rbs = [e for e in entries if e["act"] == "ACK" and e.get("re") == req["seq"]
+           and e.get("readback") and e["from"] != req["from"] and e["seq"] not in junk]
+    for rb in rbs:
+        bits = [f"read back by {rb['from']} in #{rb['seq']}"]
+        got = rb["readback"].get("digest")
+        if want and got and got != want:
+            bits.append(f"READ A DIFFERENT VERSION ({got[:19]}... vs the REQUEST's "
+                        f"{want[:19]}...)")
+        elif want and not got:
+            bits.append("no digest given for the referenced artifact")
+        replies = [e for e in entries if e.get("re") == rb["seq"] and e["from"] == req["from"]
+                   and e["seq"] not in junk]
+        if not replies:
+            bits.append(f"awaiting {req['from']}'s confirmation (ACK --re {rb['seq']}) or "
+                        "correction")
+        elif replies[-1]["act"] == "ACK":
+            bits.append(f"confirmed by {req['from']} in #{replies[-1]['seq']}")
+        else:
+            bits.append(f"CORRECTED by {req['from']} in #{replies[-1]['seq']}")
+        out.append("; ".join(bits))
+    if req.get("wants_readback") and not rbs:
+        out.append("read-back requested; none yet (ACK --re "
+                   f"{req['seq']} --acceptance ... --boundary ...)")
+    return out
+
+
 def request_status(req, entries, now=None):
     """Who has ACKed an open REQUEST, and how old its thread's newest entry is (#31).
 
@@ -1799,8 +1851,8 @@ def request_status(req, entries, now=None):
         head = "not acked"
     last = ("nothing since the request" if newest["seq"] == req["seq"]
             else f"last activity #{newest['seq']} by {newest['from']} {_ago(newest['ts'], now)}")
+    pend = readback_status(req, entries)
     obs = observations(entries)
-    pend = []
     ext = [x for x in sorted(thread) if x in obs]
     for x in ext[-1:]:  # Hallmark, #67: the latest external DONE drives the status line
         o = obs.get(x)
@@ -2173,6 +2225,12 @@ def cmd_post(a):
             raise BatonError("--needs N and --approvers a,b,c go together")
         e["needs"] = {"n": a.needs,
                       "approvers": [x.strip() for x in a.approvers.split(",") if x.strip()]}
+    if a.acceptance or a.boundary or a.forbids or a.read_digest:
+        e["readback"] = {k: v.strip() for k, v in (
+            ("acceptance", a.acceptance), ("boundary", a.boundary), ("forbids", a.forbids),
+            ("digest", a.read_digest)) if v and v.strip()}
+    if a.readback:
+        e["wants_readback"] = True
     if a.outcome:
         e["outcome"] = a.outcome.strip().lower()
     if e["act"] == "DONE" and a.artifact and a.artifact.strip():
@@ -3112,6 +3170,13 @@ def main(argv=None):
     s.add_argument("--needs", type=int, metavar="N",
                    help="REQUEST: a joint approval needing N GOs from --approvers (#28)")
     s.add_argument("--approvers", metavar="A,B,C", help="who may approve a --needs REQUEST")
+    s.add_argument("--readback", action="store_true",
+                   help="REQUEST: ask the recipient to ACK with a read-back before work (#22)")
+    s.add_argument("--acceptance", help="ACK read-back: the acceptance test, in your words")
+    s.add_argument("--boundary", help="ACK read-back: one boundary the work must respect")
+    s.add_argument("--forbids", help="ACK read-back: one action or input the brief forbids")
+    s.add_argument("--read-digest", dest="read_digest",
+                   help="ACK read-back: digest of the referenced artifact as you read it")
     s.add_argument("--outcome", help="OBSERVED: what the read-back found (" +
                    ", ".join(OUTCOMES) + ") (#27)")
     s.add_argument("--trigger", help="ESCALATE: why a human must decide (" +

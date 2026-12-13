@@ -161,6 +161,14 @@ POST_TOOL = {
                                        + ", ".join(baton.TRIGGERS) + ")"},
             "outcome": {"type": "string", "enum": list(baton.OUTCOMES),
                         "description": "OBSERVED only: what reading back the artifact found"},
+            "acceptance": {"type": "string", "maxLength": 1000,
+                           "description": "ACK read-back: the acceptance test, in your words"},
+            "boundary": {"type": "string", "maxLength": 1000,
+                         "description": "ACK read-back: one boundary the work must respect"},
+            "forbids": {"type": "string", "maxLength": 1000,
+                        "description": "ACK read-back: one thing the brief forbids"},
+            "read_digest": {"type": "string", "pattern": baton.DIGEST.pattern,
+                            "description": "ACK read-back: digest of the artifact as read"},
             "artifact": {"type": "string", "maxLength": 500,
                          "description": "OBSERVED only: the URL or path you actually read back"},
         },
@@ -306,6 +314,11 @@ def t_post(who, args, box):
     ref = {k: args[k].strip() for k in ("ticket", "sha", "artifact") if args.get(k, "").strip()}
     if ref:
         e["ref"] = ref
+    rb = {k: args[a] for k, a in (("acceptance", "acceptance"), ("boundary", "boundary"),
+                                  ("forbids", "forbids"), ("digest", "read_digest"))
+          if args.get(a)}
+    if rb:
+        e["readback"] = rb
     ev = {k: args[k] for k in ("checked", "not_checked", "n", "result") if args.get(k)}
     if ev:
         e["evidence"] = ev

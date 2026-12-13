@@ -3296,3 +3296,61 @@ class Observed(BatonCase):
         r = self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "x",
                       "--outcome", "served", ok=False)
         self.assertIn("--outcome is for OBSERVED", r.stderr)
+
+
+class ReadBack(BatonCase):
+    """#22 (D13): an optional read-back on ACK, digests on REQUEST references, and the
+    requester confirming or correcting before work starts."""
+
+    D1 = "sha256:" + "a" * 64
+    D2 = "sha256:" + "b" * 64
+
+    def setUp(self):
+        BatonCase.setUp(self)
+        for who in ("forge", "assay"):
+            self.run_b("keygen", "--as", who)
+        self.post("--as", "forge", "--to", "assay", "--act", "REQUEST", "--text", "migrate",
+                  "--artifact", "https://example.com/brief", "--digest", self.D1, "--readback")
+
+    def readback(self, digest=None, ok=True):
+        extra = ["--read-digest", digest] if digest else []
+        return self.post("--as", "assay", "--to", "forge", "--act", "ACK", "--re", "1",
+                         "--acceptance", "all rows copied, counts match",
+                         "--boundary", "no writes to prod before 18:00", *extra, ok=ok)
+
+    def status(self):
+        return self.run_b("waiting", "--as", "forge").stdout
+
+    def test_requested_then_read_back_then_confirmed(self):
+        self.assertIn("read-back requested; none yet", self.status())
+        self.readback(self.D1)
+        self.assertIn("awaiting forge's confirmation (ACK --re 2)", self.status())
+        self.post("--as", "forge", "--to", "assay", "--act", "ACK", "--re", "2")
+        self.assertIn("confirmed by forge in #3", self.status())
+
+    def test_a_different_version_is_flagged(self):
+        self.readback(self.D2)
+        self.assertIn("READ A DIFFERENT VERSION", self.status())
+
+    def test_a_correction_is_shown(self):
+        self.readback(self.D1)
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--re", "2",
+                  "--text", "boundary is 20:00, not 18:00")
+        self.assertIn("CORRECTED by forge in #3", self.status())
+
+    def test_show_renders_the_read_back(self):
+        self.readback(self.D1)
+        out = self.run_b("show", "2").stdout
+        self.assertIn("ACCEPTANCE: all rows copied", out)
+        self.assertIn("BOUNDARY: no writes to prod", out)
+
+    def test_validation(self):
+        r = self.post("--as", "assay", "--to", "forge", "--act", "ACK", "--re", "1",
+                      "--acceptance", "x", ok=False)
+        self.assertIn("--boundary", r.stderr)
+        r = self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "x",
+                      "--acceptance", "x", "--boundary", "y", ok=False)
+        self.assertIn("goes on an ACK of a REQUEST", r.stderr)
+        r = self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "x",
+                      "--readback", ok=False)
+        self.assertIn("--readback is for a REQUEST", r.stderr)
