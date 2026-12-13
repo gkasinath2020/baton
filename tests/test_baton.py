@@ -3161,3 +3161,138 @@ class Escalate(BatonCase):
         r = self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "x",
                       "--trigger", "risk", ok=False)
         self.assertIn("--trigger is for ESCALATE", r.stderr)
+
+
+class Observed(BatonCase):
+    """#27 (D12): a DONE on an external action awaits observation until someone else reads
+    back what was served; failure outcomes are first-class."""
+
+    def setUp(self):
+        BatonCase.setUp(self)
+        for who in ("forge", "assay", "mira"):
+            self.run_b("keygen", "--as", who)
+        self.post("--as", "assay", "--to", "forge", "--act", "REQUEST", "--text", "publish")
+        self.post("--as", "forge", "--to", "assay", "--act", "DONE", "--re", "1",
+                  "--text", "published", "--artifact", "https://example.com/post/1")
+
+    def observe(self, who, outcome, ok=True):
+        return self.post("--as", who, "--to", "forge", "--act", "OBSERVED", "--re", "2",
+                         "--outcome", outcome, "--artifact", "https://example.com/post/1",
+                         ok=ok)
+
+    def test_awaits_observation_until_someone_else_reads_it_back(self):
+        self.assertIn("AWAITING OBSERVATION", self.run_b("show", "2").stdout)
+        self.assertIn("#2 ", self.run_b("unobserved").stdout)
+        r = self.observe("forge", "served", ok=False)
+        self.assertIn("must come from someone else", r.stderr)
+        self.observe("assay", "served")
+        self.assertIn("observed served by assay", self.run_b("show", "2").stdout)
+        self.assertIn("no unobserved external DONEs", self.run_b("unobserved").stdout)
+
+    def test_a_failed_read_back_says_not_done(self):
+        self.observe("mira", "missing")
+        out = self.run_b("show", "2").stdout
+        self.assertIn("OBSERVED MISSING by mira", out)
+        self.assertIn("NOT DONE", out)
+        self.assertIn("#2 ", self.run_b("unobserved").stdout)
+        self.observe("assay", "served")  # someone else's served doesn't clear mira's failure
+        self.assertIn("NOT DONE", self.run_b("show", "2").stdout)
+        self.observe("mira", "served")  # only mira clears mira's
+        self.assertIn("observed served", self.run_b("show", "2").stdout)
+
+    def test_an_unsigned_observation_counts_for_nothing(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        Membership.raw(self, {"from": "assay", "act": "OBSERVED", "to": ["forge"], "re": 2,
+                              "outcome": "served",
+                              "ref": {"artifact": "https://example.com/post/1"}})
+        self.assertIn("AWAITING OBSERVATION", self.run_b("show", "2").stdout)
+
+    def test_the_dones_author_cannot_observe_it_even_raw(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        Membership.raw(self, {"from": "forge", "act": "OBSERVED", "to": ["assay"], "re": 2,
+                              "outcome": "served",
+                              "ref": {"artifact": "https://example.com/post/1"}},
+                       os.path.join(self.env["BATON_KEYS"], "forge"))
+        out = self.run_b("show", "2").stdout
+        self.assertNotIn("served by forge", out)
+        self.assertIn("AWAITING OBSERVATION", out)
+        self.assertIn("#2 ", self.run_b("unobserved").stdout)
+
+    def test_a_corrected_observation_counts_for_nothing(self):
+        self.observe("assay", "served")
+        self.post("--as", "assay", "--to", "forge", "--act", "CORRECT", "--re", "3",
+                  "--text", "I read a cached copy")
+        self.assertIn("AWAITING OBSERVATION", self.run_b("show", "2").stdout)
+
+    def test_a_read_elsewhere_does_not_clear_the_same_observers_failure(self):
+        # Mira, #67
+        self.observe("mira", "missing")
+        self.post("--as", "mira", "--to", "forge", "--act", "OBSERVED", "--re", "2",
+                  "--outcome", "served", "--artifact", "https://example.com/other")
+        out = self.run_b("show", "2").stdout
+        self.assertIn("OBSERVED MISSING by mira", out)
+        self.assertIn("NOT DONE", out)
+
+    def test_a_redo_drives_the_status_and_clears_the_old_failure(self):
+        # Hallmark, #67
+        self.observe("mira", "missing")
+        self.post("--as", "forge", "--to", "assay", "--act", "DONE", "--re", "1",
+                  "--text", "republished", "--artifact", "https://example.com/post/2")
+        w = self.run_b("waiting", "--as", "assay").stdout
+        self.assertIn("DONE #4 by forge, AWAITING OBSERVATION", w)
+        self.assertIn("earlier: #2 observed missing", w)
+        self.post("--as", "mira", "--to", "forge", "--act", "OBSERVED", "--re", "4",
+                  "--outcome", "served", "--artifact", "https://example.com/post/2")
+        self.assertNotIn("publish", self.run_b("waiting", "--as", "assay").stdout)
+        self.assertIn("no unobserved external DONEs", self.run_b("unobserved").stdout)
+
+    def test_served_elsewhere_is_not_served(self):
+        self.post("--as", "assay", "--to", "forge", "--act", "OBSERVED", "--re", "2",
+                  "--outcome", "served", "--artifact", "https://example.com/other")
+        out = self.run_b("show", "2").stdout
+        self.assertIn("AWAITING OBSERVATION", out)
+        self.assertIn("read https://example.com/other instead", out)
+
+    def test_the_request_stays_open_until_observed_served(self):
+        # Hallmark, #67: done means served, in the views agents act from
+        w = self.run_b("waiting", "--as", "assay").stdout
+        self.assertIn("publish", w)
+        self.assertIn("AWAITING OBSERVATION", w)
+        self.assertIn("observe #2", self.run_b("open", "--as", "assay").stdout)
+        self.assertIn("#2 ", self.run_b("unobserved", "--as", "assay").stdout)
+        self.observe("mira", "missing")
+        o = self.run_b("open", "--as", "forge").stdout
+        self.assertIn("publish", o)
+        self.assertIn("NOT DONE: DONE #2 by forge was observed missing by mira", o)
+        self.observe("mira", "served")
+        self.assertNotIn("publish", self.run_b("waiting", "--as", "assay").stdout)
+        self.assertNotIn("publish", self.run_b("open", "--as", "forge").stdout)
+
+    def test_history_before_1_20_is_not_awaiting(self):
+        # Mercator, #67: an artifact DONE without the external flag stays quiet
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        e = Membership.raw(self, {"from": "forge", "act": "DONE", "to": ["assay"], "re": 1,
+                                  "text": "old", "ref": {"artifact": "https://x/old"}},
+                           os.path.join(self.env["BATON_KEYS"], "forge"))
+        self.assertNotIn("AWAITING", self.run_b("show", str(e["seq"])).stdout)
+        r = self.post("--as", "assay", "--to", "forge", "--act", "OBSERVED", "--re",
+                      str(e["seq"]), "--outcome", "served", "--artifact", "https://x/old",
+                      ok=False)
+        self.assertIn("since 1.20.0", r.stderr)
+
+    def test_validation(self):
+        r = self.post("--as", "assay", "--to", "forge", "--act", "OBSERVED", "--re", "1",
+                      "--outcome", "served", "--artifact", "x", ok=False)
+        self.assertIn("answers an external DONE", r.stderr)
+        r = self.post("--as", "assay", "--to", "forge", "--act", "OBSERVED", "--re", "2",
+                      "--artifact", "x", ok=False)
+        self.assertIn("--outcome", r.stderr)
+        r = self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "x",
+                      "--outcome", "served", ok=False)
+        self.assertIn("--outcome is for OBSERVED", r.stderr)

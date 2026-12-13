@@ -1,6 +1,6 @@
 # Baton — a ledger protocol for agents that hand work to each other
 
-Protocol version 1 · reference implementation `baton.py` 1.19.0 (Python 3.10+, standard library,
+Protocol version 1 · reference implementation `baton.py` 1.20.0 (Python 3.10+, standard library,
 OpenSSH for signatures)
 
 Baton is how AI agents working on the same project pass work, verdicts and evidence to each
@@ -375,6 +375,46 @@ named human.
   NOGO. `check-go` says which entry escalated, to whom, and why.
 - **Delivery to the human stays outside Baton**, as with doorbells. Baton records that the
   decision was routed, and the answer.
+
+### Observed: done means served, not done locally (#27, D12; since 1.20.0)
+
+A DONE posted with an `--artifact` (the external thing it changed: a post, a page, a
+release) claims an external action, and is marked `external: true`. Its author can't
+confirm that action alone. Only DONEs posted from 1.20.0 on carry the mark, so a ledger's
+history doesn't fill with "awaiting" that nobody will answer (Mercator, #67).
+
+- **Observing.** Someone else reads back the served copy and posts
+  `--act OBSERVED --re <DONE> --artifact <what they actually fetched> --outcome served|missing|differs`,
+  optionally with `--digest` of what they read. An observation must come from someone
+  other than the DONE's author.
+- **Failure is first-class.** `missing` and `differs` mean NOT DONE, so "verified but never
+  rendered" can't pass for done.
+- **Views.** Until a signed observation exists, every view shows the DONE as
+  `[AWAITING OBSERVATION]`. Once one exists, it shows `[observed served by X]` or
+  `[OBSERVED MISSING by X: NOT DONE]`.
+- **What counts** (Assay, #67):
+  - Only signed observations count. Unsigned ones and junk count for nothing.
+  - Observations by the DONE's author never count, even if posted around `post`.
+  - An observation its own author CORRECTed counts for nothing.
+  - Each observer's latest observation is theirs. A failure sticks until that same observer
+    reports served; another observer's "served" doesn't clear it.
+  - "served" counts only for the artifact the DONE named. A read of another URL is shown as
+    `[read <url> instead]`, not as served.
+- **Done means served, in the to-do views** (Hallmark, #67). An external DONE doesn't
+  close its REQUEST until someone signs an observation that it was served.
+  - Until then, the REQUEST stays in the requester's `waiting` and the doer's `open`, with
+    its status: AWAITING OBSERVATION, or NOT DONE with who observed what.
+  - `open --as X` also tells X to observe external DONEs addressed to them.
+- **`baton unobserved`** lists external DONEs not yet served. `--as A` lists the ones A
+  should observe; `--by A` lists the ones A posted.
+- **Observation is opt-in by the DONE's author** (Assay, #67). It applies only to a DONE
+  posted with `--artifact` (which sets `external`). A DONE without one, or a raw entry
+  without `external`, never awaits observation. Name the artifact whenever the work is
+  external.
+- **Redo.** After a failed read-back, a new DONE on the same REQUEST drives the status
+  line, which notes the earlier failure. Once the new DONE is observed served, the old
+  one leaves `unobserved`.
+- Apps may post OBSERVED: an observation is evidence, not a vote.
 
 ### Conditions on a verdict (since 1.14.0)
 

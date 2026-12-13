@@ -36,7 +36,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.19.0"
+__version__ = "1.20.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -47,7 +47,7 @@ NAMESPACE = "baton"
 MCP_NAMESPACE = "baton-mcp"
 #: What an app may post. Approvals (GO, NOGO), closers (DONE, DECLINE) and CORRECT, which
 #: can supersede a GO, stay CLI-only (#30).
-MCP_ACTS = {"INFORM", "REQUEST", "ACK", "FINDING", "COUNT", "ESCALATE"}
+MCP_ACTS = {"INFORM", "REQUEST", "ACK", "FINDING", "COUNT", "ESCALATE", "OBSERVED"}
 
 ACTS = {
     # act: (needs_re, needs_text)
@@ -62,6 +62,7 @@ ACTS = {
     "COUNT": (False, False),
     "CORRECT": (True, True),
     "ESCALATE": (True, True),  # #26 (D11): a decision routed to one named human
+    "OBSERVED": (True, False),  # #27 (D12): someone else read back what a DONE served
     # membership on the ledger (#25): posted with baton charter/admit/remove/rotate
     "ADMIT": (False, False),
     "REMOVE": (False, True),
@@ -85,6 +86,9 @@ VERDICTS = {"GO", "NOGO"}
 #: Why an agent escalated (#26). Kebab-case; these are the usual ones, others are allowed.
 TRIGGERS = ("disagreement", "nogo", "missing-check", "risk", "policy", "authority", "other")
 TRIGGER = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
+#: What an observer found when it read back an external action (#27): the failure shapes
+#: are first-class, so "verified but not served" can't be mistaken for done.
+OUTCOMES = ("served", "missing", "differs")
 # Acts whose scope or correction must survive skimming: read --brief prints them in full.
 FULL_IN_BRIEF = {"GO", "NOGO", "FINDING", "CORRECT"}
 # Guard verdicts worth a reader's attention. Others ("allowed", "monitored", "unchecked")
@@ -911,6 +915,23 @@ def validate(e, entries):
                              + ", ".join(TRIGGERS))
     elif "trigger" in e:
         raise BatonError("--trigger is for ESCALATE")
+    if act == "OBSERVED":
+        by = {x["seq"]: x for x in entries}
+        done = by.get(e.get("re"))
+        if not done or done["act"] != "DONE" or not done.get("external"):
+            raise BatonError("OBSERVED answers an external DONE: one posted with --artifact "
+                             "since 1.20.0 (the external thing it changed)")
+        if done["from"] == e["from"]:
+            raise BatonError(f"#{done['seq']} is {e['from']}'s own DONE: an observation must "
+                             "come from someone else (D12)")
+        if e.get("outcome") not in OUTCOMES:
+            raise BatonError("OBSERVED needs --outcome: " + ", ".join(OUTCOMES))
+        if not (e.get("ref") or {}).get("artifact"):
+            raise BatonError("OBSERVED needs --artifact: the URL or path you actually read back")
+    elif "outcome" in e:
+        raise BatonError("--outcome is for OBSERVED")
+    if e.get("external") and not (act == "DONE" and (e.get("ref") or {}).get("artifact")):
+        raise BatonError("external is set on a DONE that names an --artifact")
     if e.get("conditions") and act not in VERDICTS:
         raise BatonError(f"--conditions is for GO and NOGO, not {act}")
     if "severity" in e:
@@ -1271,6 +1292,8 @@ def render(e, sup=None, brief=False, entries=None):
     sup = sup or {}
     ref, ev, g = e.get("ref", {}), e.get("evidence", {}), e.get("guard", {})
     head = f"#{e['seq']} {e['ts'][11:16]}Z {e['from']}→{','.join(e['to'])} {e['act']}"
+    if entries is not None and e["act"] == "DONE":
+        head += observation_note(e, entries)
     if entries is not None and e["seq"] in junk_seqs(entries):
         head = f"[JUNK: {e['from']} is not a member; don't act on it] " + head
     odd = [n for n in [e["from"]] + list(e["to"]) if n != "*" and not NAME.match(n)]
@@ -1363,6 +1386,8 @@ def render(e, sup=None, brief=False, entries=None):
         lines.append(f"  CONDITION: {c}")
     if e.get("trigger"):
         lines.append(f"  ESCALATED TO {e['to'][0]}, trigger: {e['trigger']}")
+    if e.get("outcome"):
+        lines.append(f"  OBSERVED: {e['outcome'].upper()}")
     if e.get("needs"):
         lines.append(f"  NEEDS {e['needs']['n']} GO(s) from: {', '.join(e['needs']['approvers'])}"
                      " (any one's NOGO vetoes)")
@@ -1418,6 +1443,9 @@ def _closed_by(entries, poster_ok):
             continue
         if by[s].get("needs") and e["act"] in VERDICTS:
             continue  # D9: a joint approval closes when enough approvers agree, below
+        if e["act"] == "DONE" and e.get("external") and \
+                observations(entries).get(e["seq"], {}).get("state") != "served":
+            continue  # Hallmark, #67: done means served; it stays open until observed
         closed.add(s)
     for r in entries:
         if r["act"] == "REQUEST" and r.get("needs") and r["seq"] not in closed:
@@ -1536,6 +1564,70 @@ def _thread_root(seq, by):
     return root
 
 
+_OBS = {}
+
+
+def observations(entries):
+    """#27 (D12): {DONE seq: {"state": awaiting|served|failed, "served": [...], "failed": [...],
+    "elsewhere": [...]}} for every DONE that names an --artifact. Computed once per ledger
+    state. Rules (Assay, #67):
+    - only signed observations count, from anyone but the DONE's author;
+    - an observation its own author CORRECTed counts for nothing;
+    - each observer's latest observation is theirs; a failure sticks until that same
+      observer reports served;
+    - "served" counts only for the artifact the DONE named; a read of anything else is
+      listed as elsewhere, not as served."""
+    if not entries:
+        return {}
+    # id() as well as the tip: tests and callers pass synthetic lists without hashes
+    k = (id(entries), len(entries), entries[-1].get("hash"))
+    if k not in _OBS:
+        _OBS.clear()
+        junk, v = junk_seqs(entries), verifier(entries)
+        by = {e["seq"]: e for e in entries}
+        dones = {e["seq"]: e for e in entries
+                 if e["act"] == "DONE" and e.get("external") and e["seq"] not in junk}
+        corrected = {e["re"] for e in entries if e["act"] == "CORRECT" and e.get("re") in by
+                     and by[e["re"]]["from"] == e["from"] and v.check(e) is True}
+        # Mira, #67: each observer's latest read of the NAMED artifact is kept apart from
+        # their reads of anything else, so a later read elsewhere can't clear a failure
+        here_by = {s: {} for s in dones}
+        away_by = {s: {} for s in dones}
+        for e in entries:
+            d = dones.get(e.get("re"))
+            if e["act"] != "OBSERVED" or d is None or e["seq"] in junk or \
+                    e["from"] == d["from"] or e["seq"] in corrected or v.check(e) is not True:
+                continue
+            named = (e.get("ref") or {}).get("artifact") == d["ref"]["artifact"]
+            (here_by if named else away_by)[d["seq"]][e["from"]] = e
+        out = {}
+        for s, d in dones.items():
+            here = list(here_by[s].values())
+            obs = here + list(away_by[s].values())
+            failed = [o for o in here if o["outcome"] != "served"]
+            served = [o for o in here if o["outcome"] == "served"]
+            out[s] = {"state": "failed" if failed else "served" if served else "awaiting",
+                      "served": served, "failed": failed,
+                      "elsewhere": [o for o in obs if o not in here]}
+        _OBS[k] = out
+    return _OBS[k]
+
+
+def observation_note(e, entries):
+    obs = observations(entries).get(e["seq"])
+    if obs is None:
+        return ""
+    extra = "".join(f" [read {o['ref']['artifact']} instead, {o['from']} #{o['seq']}]"
+                    for o in obs["elsewhere"])
+    if obs["state"] == "failed":
+        return " " + " ".join(f"[OBSERVED {o['outcome'].upper()} by {o['from']}, #{o['seq']}: "
+                              "NOT DONE]" for o in obs["failed"]) + extra
+    if obs["state"] == "served":
+        return (" [observed served by " + ", ".join(f"{o['from']} #{o['seq']}"
+                                                    for o in obs["served"]) + "]" + extra)
+    return " [AWAITING OBSERVATION]" + extra
+
+
 def interested_parties(esc, entries):
     """Who may not relay the human's answer (Assay, #66): the escalator, the author of every
     GO in the thread, and the REQUEST's author at its root."""
@@ -1556,10 +1648,16 @@ def relays_answer(e, esc, interested):
         e["from"] != esc["to"][0] and e["from"] not in interested
 
 
+def is_no(act):
+    """One definition of a 'no' answer for escalations (Mira, #66)."""
+    return act in ("DECLINE", "NOGO")
+
+
 def escalation_state(esc, entries):
     """(answer, conflicting relays). Precedence, whatever the order (Mira, #66): the human's
     latest signed answer always wins; else the escalator's withdrawing CORRECT, unless a
-    relayed answer says no (Assay, #66); else the relays, if they agree. Relays that disagree (one says yes, another no) answer nothing:
+    relayed answer says no (Assay, #66); else the relays, if they agree. Relays that
+    disagree (one says yes, another no) answer nothing:
     held until the human signs, or a relayer CORRECTs theirs. Only signed CLI entries
     count."""
     thread = _thread_of(esc["seq"], entries)
@@ -1584,8 +1682,8 @@ def escalation_state(esc, entries):
         return own, []
     gone = {(c.get("re"), c["from"]) for c in corrected}  # a relayer withdrawing its own relay
     live = [r for r in relays.values() if (r["seq"], r["from"]) not in gone]
-    conflict = len({r["act"] in ("DONE", "GO") for r in live}) > 1
-    said_no = any(r["act"] in ("DECLINE", "NOGO") for r in live)
+    conflict = len({is_no(r["act"]) for r in live}) > 1
+    said_no = any(is_no(r["act"]) for r in live)
     # Assay, #66: the escalator may withdraw an unanswered escalation or one relayed as yes,
     # but not walk away from a relayed no or a disagreement
     if withdrawal and not said_no:
@@ -1701,7 +1799,25 @@ def request_status(req, entries, now=None):
         head = "not acked"
     last = ("nothing since the request" if newest["seq"] == req["seq"]
             else f"last activity #{newest['seq']} by {newest['from']} {_ago(newest['ts'], now)}")
-    return f"[{head}; {last}]"
+    obs = observations(entries)
+    pend = []
+    ext = [x for x in sorted(thread) if x in obs]
+    for x in ext[-1:]:  # Hallmark, #67: the latest external DONE drives the status line
+        o = obs.get(x)
+        earlier = [f"#{y} observed {obs[y]['failed'][0]['outcome']}" for y in ext[:-1]
+                   if obs[y]["state"] == "failed"]
+        if earlier:
+            pend.append("earlier: " + ", ".join(earlier))
+        if o and o["state"] != "served":
+            d = entries[x - 1]
+            if o["state"] == "failed":
+                pend.append(f"NOT DONE: DONE #{x} by {d['from']} was observed "
+                            + ", ".join(f"{f['outcome']} by {f['from']} in #{f['seq']}"
+                                        for f in o["failed"]))
+            else:
+                pend.append(f"DONE #{x} by {d['from']}, AWAITING OBSERVATION: someone else "
+                            f"reads back {d['ref']['artifact']} and posts OBSERVED --re {x}")
+    return f"[{head}; {last}]" + "".join(f"\n  [{p}]" for p in pend)
 
 
 def blocked_items(entries):
@@ -2057,6 +2173,12 @@ def cmd_post(a):
             raise BatonError("--needs N and --approvers a,b,c go together")
         e["needs"] = {"n": a.needs,
                       "approvers": [x.strip() for x in a.approvers.split(",") if x.strip()]}
+    if a.outcome:
+        e["outcome"] = a.outcome.strip().lower()
+    if e["act"] == "DONE" and a.artifact and a.artifact.strip():
+        # #27 (D12), Mercator: only DONEs posted from 1.20.0 on await observation, so a
+        # ledger's history doesn't fill with "awaiting" that nobody will ever answer
+        e["external"] = True
     if a.trigger:
         e["trigger"] = a.trigger.strip().lower()
         if e["act"] == "ESCALATE" and a.blocked_on is None:
@@ -2437,10 +2559,15 @@ def cmd_open(a):
         print(render(e, sup, entries=entries) + f"\n  [ESCALATED TO YOU: {e['trigger']}; "
               "answer with DONE, DECLINE, GO or NOGO --re this. Your answer decides this "
               "escalation; it doesn't lift another approver's standing NOGO (D10)]\n")
+    todo = to_observe(a.as_, entries, since=a.since)
+    for d in todo:  # Hallmark, #67: tell the people who can observe it
+        print(render(d, sup, brief=True, entries=entries) + f"\n  [observe #{d['seq']}: "
+              f"fetch {d['ref']['artifact']} and post OBSERVED --re {d['seq']} --outcome "
+              "served|missing|differs]\n")
     reqs = [e for e in open_requests(a.as_, entries) if e["seq"] >= a.since]
     for e in reqs:
         print(render(e, sup, entries=entries) + "\n  " + request_status(e, entries) + "\n")
-    if not reqs and not escs:  # Hallmark, #66
+    if not reqs and not escs and not todo:  # Hallmark, #66
         print(f"(no open requests for {a.as_})")
 
 
@@ -2472,6 +2599,44 @@ def cmd_blocked(a):
         print()
     if not items:
         print("(nothing is blocked on " + (a.on if a.on else "anyone") + ")")
+
+
+def to_observe(who, entries, since=0):
+    """External DONEs addressed to ``who``, by someone else, that ``who`` hasn't observed and
+    that aren't served yet: what ``who`` should read back (Hallmark, #67)."""
+    obs = observations(entries)
+    out = []
+    for s, o in obs.items():
+        d = entries[s - 1]
+        mine = {x["from"] for x in o["served"] + o["failed"] + o["elsewhere"]}
+        if s >= since and o["state"] == "awaiting" and d["from"] != who and \
+                addressed_to(d, who) and who not in mine:
+            out.append(d)
+    return out
+
+
+def cmd_unobserved(a):
+    """#27: external DONEs nobody else has read back, or whose read-back failed. --as: the
+    ones this agent should observe; --by: the ones this agent posted."""
+    entries = load()
+    sup, obs = superseded(entries), observations(entries)
+    if a.as_:
+        rows = to_observe(a.as_, entries)
+    else:
+        by = {e["seq"]: e for e in entries}
+
+        def redone(s):  # Hallmark, #67: a later DONE on the same REQUEST was served
+            r = nearest_request(by[s], by)
+            return r is not None and any(
+                t > s and o2["state"] == "served" and nearest_request(by[t], by) == r
+                for t, o2 in obs.items())
+        rows = [entries[s - 1] for s, o in obs.items() if o["state"] != "served"
+                and not redone(s) and (not a.by or entries[s - 1]["from"] == a.by)]
+    for e in rows:
+        print(render(e, sup, brief=True, entries=entries) + "\n")
+    if not rows:
+        who = (f" for {a.as_} to observe" if a.as_ else f" by {a.by}" if a.by else "")
+        print(f"(no unobserved external DONEs{who})")
 
 
 def cmd_show(a):
@@ -2947,6 +3112,8 @@ def main(argv=None):
     s.add_argument("--needs", type=int, metavar="N",
                    help="REQUEST: a joint approval needing N GOs from --approvers (#28)")
     s.add_argument("--approvers", metavar="A,B,C", help="who may approve a --needs REQUEST")
+    s.add_argument("--outcome", help="OBSERVED: what the read-back found (" +
+                   ", ".join(OUTCOMES) + ") (#27)")
     s.add_argument("--trigger", help="ESCALATE: why a human must decide (" +
                    ", ".join(TRIGGERS) + ") (#26)")
     s.add_argument("--subject")
@@ -2962,7 +3129,8 @@ def main(argv=None):
     s.add_argument("--ticket")
     s.add_argument("--mr")
     s.add_argument("--artifact", help="path or URL to supporting evidence")
-    s.add_argument("--digest", help="sha256:<hex> (or sha512:<hex>) of the built file a GO approves")
+    s.add_argument("--digest",
+                   help="sha256:<hex> (or sha512:<hex>) of the built file a GO approves")
     s.add_argument("--checked", action="append")
     s.add_argument("--not-checked", dest="not_checked", action="append")
     s.add_argument("--carried", action="append", metavar="N.k",
@@ -3028,6 +3196,11 @@ def main(argv=None):
                    "or (without --as) entry numbers to reprint")
     s.set_defaults(fn=cmd_bell)
 
+    s = sub.add_parser("unobserved", help="external DONEs nobody else has read back, or whose "
+                       "read-back failed (#27)")
+    s.add_argument("--as", dest="as_", help="the ones addressed to you to observe")
+    s.add_argument("--by", help="only DONEs posted by this agent")
+    s.set_defaults(fn=cmd_unobserved)
     s = sub.add_parser("blocked", help="what is waiting on a person, grouped by person (#54)")
     s.add_argument("--on", metavar="NAME", help="only what waits on NAME")
     s.set_defaults(fn=cmd_blocked)
