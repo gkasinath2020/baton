@@ -106,5 +106,13 @@ way back exists.
 
 Chartering the live ledgers (approved by GK) waited on a way back. Since 1.22.0, `baton
 dissolve` lets the owner undo a charter. A DISSOLVE returns a ledger to where it was before the
-charter (membership by `allowed_signers`), but it can't itself be undone yet: chartering a
-dissolved ledger again isn't built (#73). So dissolve only deliberately (Hallmark, #72).
+charter (membership by `allowed_signers`). Since 1.24.0 a DISSOLVE can be undone too:
+`baton charter` again starts a new era (#73), and every reader pins its hash.
+
+GK decided (14 Dec, relayed by Hallmark) that re-chartering ships before anyone dissolves a
+live ledger (dney-bus, lifemappa). That condition is met once every reader of a ledger runs
+1.24.0 or later: check before dissolving (Hallmark, #79). A dissolve is still the owner's
+deliberate call.
+
+Chartering itself is unblocked technically. When to charter a live ledger is GK's call (Mira,
+#72).

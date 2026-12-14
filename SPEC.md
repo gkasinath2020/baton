@@ -149,9 +149,44 @@ DISSOLVE.
   Upgrade every reader before relying on a dissolve.
 - Only the owner's signed CLI DISSOLVE counts. Anything else is IGNORED, like any invalid
   membership entry.
-- After a DISSOLVE, readers ignore membership entries, and `charter`, `admit`, `remove` and
-  `rotate` refuse. Chartering the same ledger again isn't built yet. Nothing on the ledger
-  rules it out, so a later release can add it.
+- After a DISSOLVE, readers ignore `admit`, `remove` and `rotate`, and the CLI refuses them;
+  only a new charter changes membership again.
+
+**Chartering again (since 1.24.0, #73).** After a DISSOLVE, `baton charter --as <owner>` starts
+a new **era**. GK decided this ships before anyone dissolves a live ledger (14 Dec).
+- Each era has its own charter, members and owner. Entries before a charter's era follow the
+  rules of the era they were appended in: era 1's charter, the `allowed_signers` interlude
+  after its DISSOLVE, era 2's charter, and so on. History never changes verdict.
+- The new charter takes its members as the first one did: the owner, plus whoever is in the
+  owner's `allowed_signers`, which the DISSOLVE rewrote to the members at the dissolve.
+- **Pins accumulate, one per era.** Every reader runs `baton pin <new hash>`; the earlier pins
+  stay, so history in earlier eras still checks against its charter. **A reader who joins later pins only the newest charter**:
+  a charter that starts a new era carries `prev_charter`, the full hash of the dissolved
+  charter before it, signed with the rest of the charter. A pin vouches for the whole entry,
+  so it vouches for that link, and so on back to the first era (Assay, #79). Only charters
+  reached that way, or pinned directly, ever count: a charter and DISSOLVE that someone with
+  write access appended stay a plain unpinned charter (`baton pin --reject` it). A charter
+  after a dissolve without the right `prev_charter` is IGNORED. (`prev` is the hash-chain
+  link every entry has; this is a separate field.)
+- **After every dissolve, anyone with write access can post an unpinned charter** and turn
+  `verify` red (NOT PINNED) for every reader, as before a first charter. It changes no
+  membership. A reader who knows it isn't theirs runs `baton pin --reject <hash>` (Assay,
+  #79). Until a reader pins the
+  new charter, it isn't in force for that reader: `verify` fails with NOT PINNED and `post`
+  refuses, as with a first charter. An unpinned charter posted by anyone else changes nothing.
+- Every pin must be a charter in force on the ledger, so a wrong or stale pin (another ledger,
+  a rewrite) still fails `verify`. `baton pin --forget <hash>` drops a pin made by mistake.
+- **A former member who isn't a member in the current era verifies BAD, not junk**, as a
+  REMOVEd name does within one era. The owner can admit them again.
+- Re-chartering can be undone the same way: dissolve again, and charter again.
+- **Mixed versions fail open on revocation** (Hallmark, #79). A 1.22 or 1.23 reader ignores
+  the new charter and stays on its own `allowed_signers`. There, a member REMOVEd in the new
+  era still verifies good, an ADMIT in the new era verifies BAD, and its `verify` still
+  passes. A 1.21 or older reader doesn't know DISSOLVE at all. (A pin file with several pins
+  reads as a mismatch on 1.23 and older, so verify fails there, but only on a host that was
+  downgraded.) So `baton charter` after a dissolve refuses without `--all-readers-upgraded`:
+  check every reader runs 1.24.0 or later first. (#80: have Baton itself warn when a
+  member last announced an older version.)
 
 What this doesn't do: a ROTATE doesn't prove possession of the new key (a member that rotates
 to someone else's public key only locks itself out). Owner succession and k-of-n admission are
