@@ -125,9 +125,9 @@ DISSOLVE.
 - **Each reader's file alone decides**, line for line with its OpenSSH options (such as
   `valid-before`). An empty file means nobody signs. Only a reader with no file at all (a
   joiner on another host) falls back to the members at the dissolve.
-- **Deleting a line revokes retroactively**, as before the charter: that member's entries
-  since the dissolve turn BAD too; entries up to the dissolve keep the charter's verdict
-  (Mira, Hallmark, #71). To revoke from a point in time, keep the line and add
+- **Deleting a line revokes that member's entries since the dissolve, retroactively**, as
+  before the charter; entries up to the dissolve keep the charter's verdict (Mira,
+  Hallmark, Assay, #71). To revoke from a point in time, keep the line and add
   `valid-before="<time>"`.
 - **Deleting the file is not emptying it** (Assay, #71). A missing file falls back to the
   members at the dissolve; an empty one means nobody signs.
