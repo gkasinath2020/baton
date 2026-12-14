@@ -3055,6 +3055,36 @@ class Dissolve(BatonCase):
                      os.path.join(self.keys, "assay"))
         self.assertIn(f"[{e['seq']}]", self.verify().stdout)
 
+    def test_a_stale_file_on_another_reader_cannot_bring_back_retired_keys(self):
+        # Hallmark, #71: another host's file was derived before the dissolve and lists
+        # every key ever admitted, including removed and rotated-away ones
+        old_forge = os.path.join(self.tmp, "old_forge")
+        shutil.copy(os.path.join(self.keys, "forge"), old_forge)
+        self.run_b("rotate", "--as", "forge")
+        self.run_b("remove", "--as", "gk", "--name", "assay", "--text", "left")
+        path = os.path.join(self.env["BATON_HOME"], "allowed_signers")
+        stale = open(path).read()
+        self.dissolve()
+        with open(path, "w") as f:
+            f.write(stale)
+        a = self.raw({"from": "assay", "act": "INFORM", "text": "back?"},
+                     os.path.join(self.keys, "assay"))
+        f_ = self.raw({"from": "forge", "act": "INFORM", "text": "leaked key"}, old_forge)
+        r = self.verify()
+        self.assertIn(f"2 BAD [{a['seq']}, {f_['seq']}]", r.stdout)
+        self.post("--as", "forge", "--to", "gk", "--act", "INFORM", "--text", "new key ok")
+        self.assertIn("2 BAD", self.verify().stdout)
+
+    def test_after_it_a_member_can_be_dropped_from_the_file(self):
+        self.dissolve()
+        path = os.path.join(self.env["BATON_HOME"], "allowed_signers")
+        kept = [l for l in open(path) if not l.startswith("assay ")]
+        with open(path, "w") as f:
+            f.writelines(kept)
+        e = self.raw({"from": "assay", "act": "INFORM", "text": "still?"},
+                     os.path.join(self.keys, "assay"))
+        self.assertIn(f"[{e['seq']}]", self.verify().stdout)
+
     def test_members_still_sign_without_a_local_allowed_signers(self):
         # a reader on another host has no allowed_signers of its own
         self.dissolve()

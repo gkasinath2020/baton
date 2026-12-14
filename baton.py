@@ -507,13 +507,10 @@ class Verifier:
         """True/False for a signed entry; None if unsigned (False on a chartered ledger)."""
         c = self.charter or self.past_charter
         if self.after_dissolve(e):
-            # back to allowed_signers, but the members at the dissolve still sign: a reader
-            # on another host has no allowed_signers of its own (it came from the ledger)
-            sub = signers_for(self.state, e["from"], entry_namespace(e)) if e.get("sig") else {}
-            if sub and not any(r["ca"] for r in sub.values()) and \
-                    check_sig(e, self._file(sub)) is True:
-                return True
-            return check_sig(e)
+            if not e.get("sig"):
+                return check_sig(e)
+            signers = self.after_dissolve_signers()
+            return check_sig(e, self._file(signers)) if signers else False
         if c is None:
             return check_sig(e)
         if e is c:
@@ -559,6 +556,27 @@ class Verifier:
 
     def after_dissolve(self, e):
         return self.dissolved is not None and e["seq"] > self.dissolved["seq"]
+
+    def after_dissolve_signers(self):
+        """Who signs after a DISSOLVE. allowed_signers is the trust root again, minus every
+        key the charter retired (Hallmark, #71): another host's file was derived before the
+        dissolve and lists every key ever admitted, so a REMOVEd or ROTATEd-away (perhaps
+        leaked) key must not sign again, whatever the file says. A reader with no file
+        (a joiner on another host) uses the members at the dissolve."""
+        if getattr(self, "_after", None) is None:
+            live = {r["key"] for r in self.state.values() if r["key"]}
+            retired = {r["key"] for _, st in self._versions for r in st.values()
+                       if r["key"] and r["key"] not in live}
+            listed = signers_file_members(signers_path())
+            if not listed:
+                out = {k: r for k, r in self.state.items() if r["key"]}
+            else:
+                out = {}
+                for m in listed:
+                    if m["key"] not in retired:
+                        out[(m["name"], m["ns"])] = {"key": m["key"], "ca": bool(m.get("ca"))}
+            self._after = out
+        return self._after
 
     def members(self, at=None):
         return self.state if at is None else self.state_for(at + 1)
@@ -2509,7 +2527,9 @@ def cmd_dissolve(a):
     del e["members"]
     _post_admin(e, entries)
     print(f"charter #{v.charter['seq']} dissolved. Members are whoever is in "
-          f"{signers_path()} again; the members at the dissolve keep signing")
+          f"{signers_path()} again, which now lists the members at the dissolve. Other "
+          "readers' copies of that file aren't changed; tell them. Keys the charter removed "
+          "or rotated away sign nothing on any 1.22+ reader, whatever its file says")
 
 
 def cmd_remove(a):
@@ -2629,6 +2649,8 @@ def cmd_pin(a):
     print(f"pinned {a.hash.strip()[:16]} in {pin_path()}"
           + (f"\nWARNING: {err}" if err else
              f"\nmatches charter #{v.charter['seq']}, owner {v.owner}" if v.charter else
+             f"\nmatches charter #{v.past_charter['seq']}, dissolved at #{v.dissolved['seq']};"
+             " history up to it is checked against it" if v.past_charter else
              "\n(the ledger has no charter yet; verify will fail until it does)"))
 
 

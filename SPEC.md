@@ -119,9 +119,24 @@ the owner can end a charter: `baton dissolve --as <owner> --text "why" --yes` po
 DISSOLVE.
 - Entries up to and including the DISSOLVE keep the charter's rules, so history still
   verifies. The dissolved charter stays pinned, and readers keep checking history against it.
-- After it, membership is `allowed_signers` again, as before the charter, and the tool
-  rewrites that file with the members at the dissolve. A removed key stays removed. A member
-  at the dissolve still verifies on a reader that has no `allowed_signers` of its own.
+- After it, membership is `allowed_signers` again, as before the charter. The owner's host
+  rewrites its file with the members at the dissolve. Other readers' files aren't changed:
+  each reader's file alone decides, so the owner tells the other readers to remove the lines
+  of anyone who should no longer sign. A post under a name that isn't in the file isn't
+  refused at post time; it verifies BAD, as before the charter.
+- **A retired key stays retired on every reader** (Hallmark, #71). A key the charter REMOVEd or
+  ROTATEd away signs nothing after the dissolve, even if a reader's file still lists it
+  (files derived before the dissolve list every key ever admitted, for pre-1.15 tools). A
+  reader with no `allowed_signers` (a joiner on another host) uses the members at the
+  dissolve.
+- **Org CA certificates after a dissolve** are checked as before the charter: against the
+  current time, with no backdating check (Assay, #71). An entry signed under a certificate
+  that has since expired turns BAD on a later verify.
+- After a dissolve, `post` no longer warns a name that isn't in the file, as before the
+  charter.
+- **Mixed versions fail safe.** A 1.15 to 1.21 reader doesn't know DISSOLVE and keeps the
+  charter in force, so a key added to `allowed_signers` after the dissolve shows BAD there.
+  Upgrade every reader before relying on a dissolve.
 - Only the owner's signed CLI DISSOLVE counts. Anything else is IGNORED, like any invalid
   membership entry.
 - After a DISSOLVE, readers ignore membership entries, and `charter`, `admit`, `remove` and
