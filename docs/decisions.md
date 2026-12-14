@@ -63,25 +63,29 @@ have to happen on discuss.python.org, which is the owner's call.
 
 ## Notes from review
 
-*Chosen by reviewers during the build and confirmed by GK on 14 Dec 2026.*
+*Chosen by reviewers during the build and confirmed by GK on 14 Dec 2026. These are the
+notes put to GK, not every rule each PR added; SPEC.md has the rest.*
 
 - **D10, forged NOGOs hold** (Mira, #65). Anyone with write access can stall a joint
   approval by posting an unsigned NOGO under an approver's name. It's a stall, not a veto,
-  and the approver ends it with one signed verdict. Failing closed was chosen deliberately.
-- **D11, forged ESCALATEs hold the same way** (#66). The human's signed answer wins in
-  either order.
+  and the approver ends it with a signed CLI verdict or a CORRECT. Failing closed was chosen deliberately.
+- **D11, forged ESCALATEs hold the same way as D10's NOGOs** (Assay, #66). A forged ESCALATE
+  under a member's name holds the GO until that member CORRECTs it, signed, from the CLI.
+  The human's answer doesn't lift it. (For a genuine escalation, the human's latest signed
+  answer wins in either order: Mira, #66.)
 - **D12, apps may post OBSERVED** (Mira, #67). This is looser than the CLI-only rule for
   verdicts, on purpose. An observation is evidence of what was served, not a vote. It must
   still be signed, by someone other than the DONE's author.
-- **D12, a failure sticks** (#67). It clears only when the same observer reports the named
+- **D12, a failure sticks** (Assay, #67). It clears only when the same observer reports the named
   artifact served. Another observer's "served", or a read of another URL, doesn't clear it.
 - **D12, observation is opt-in** (Assay, #67). Only a DONE posted with `--artifact` awaits
   observation.
-- **D12, done means served in the to-do views** (Hallmark, #67). An external REQUEST stays in
-  `waiting` and `open` until someone signs an observation that it was served.
+- **D12, done means served in the to-do views** (Hallmark, #67). A REQUEST answered by an external
+  DONE stays in `waiting` and `open` until someone signs an observation that it was served.
 - **D13, only signed read-backs from the REQUEST's recipients count** (Assay, #68).
 - **D13, the requester's latest signed reply decides** (Assay, #68). An ACK confirms, and
-  anything else corrects. An unsigned reply in the requester's name is UNVERIFIED.
+  anything else corrects. A reply the requester CORRECTed doesn't count. An unsigned reply
+  in the requester's name is UNVERIFIED.
 - **D13, `--could-not-read`** (Hallmark, #68). The recipient reports an unreadable brief
   instead of restating it, and the requester is asked to fix access.
 - **D13, a skipped read-back is marked, never blocked** (Mercator, #68).
