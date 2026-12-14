@@ -3158,36 +3158,45 @@ class Recharter(BatonCase):
         self.assertIn("1.24.0", r.stderr)
         self.assertEqual(len(self.charters()), 1)
 
-    def test_a_joiner_who_pinned_only_the_current_charter_is_told_what_to_pin(self):
-        # Hallmark, #79
+    def test_a_joiner_pins_only_the_newest_charter(self):
+        # Assay, #79: prev_charter links the eras, so one pin covers them all
         self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "era 1")
         self.run_b("remove", "--as", "gk", "--name", "assay", "--text", "left")
         first = self.charters()[0]
         c = self.recharter()
-        self.assertIn(first["hash"], self.run_b("members").stdout)  # hand over every hash
-        self.run_b("pin", "--forget", first["hash"])  # a joiner: only the current pin
-        r = self.verify()
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("earlier-era charter", r.stdout)
-        self.assertIn(f"baton pin {first['hash']}", r.stdout)
-        self.assertNotIn("is not one this reader pinned", r.stdout)
-        self.run_b("pin", first["hash"])
+        self.assertEqual(c["prev_charter"], first["hash"])
+        self.assertIn(first["hash"], self.run_b("members").stdout)
+        self.run_b("pin", "--forget", first["hash"])  # a joiner: only the newest pin
         r = self.verify()
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("0 BAD", r.stdout)
-        self.assertIn(c["hash"][:16], r.stdout)
+        self.assertNotIn("NOT PINNED", r.stdout)
 
-    def test_an_unpinned_charter_its_owner_never_dissolved_is_not_an_earlier_era(self):
-        # a member's self-made charter before the real one: not offered as "pin this"
-        home = self.env["BATON_HOME"]
+    def test_a_rogue_charter_and_dissolve_never_count_as_an_era(self):
+        # Assay/Hallmark, #79: write access alone can't add an era
         forge = os.path.join(self.keys, "forge")
         key = " ".join(open(forge + ".pub").read().split()[:2])
-        fake = self.raw({"from": "forge", "act": "ADMIT", "owner": "forge",
-                         "members": [{"name": "forge", "ns": "baton", "key": key}]}, forge)
+        self.dissolve()
+        rogue = self.raw({"from": "forge", "act": "ADMIT", "owner": "forge",
+                          "members": [{"name": "forge", "ns": "baton", "key": key}]}, forge)
+        self.raw({"from": "forge", "act": "DISSOLVE", "text": "x"}, forge)
         r = self.verify()
-        self.assertNotIn("earlier-era", r.stdout)
-        self.assertIn(f"#{fake['seq']}", r.stdout)
-        del home
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"IGNORED: #{rogue['seq']}", r.stdout)
+        self.assertNotIn(f"baton pin {rogue['hash']}", r.stdout)
+        self.assertIn("dissolved", self.run_b("members").stdout)
+
+    def test_a_pinned_charter_after_a_dissolve_without_its_link_changes_nothing(self):
+        self.dissolve()
+        gk = os.path.join(self.keys, "gk")
+        key = " ".join(open(gk + ".pub").read().split()[:2])
+        e = self.raw({"from": "gk", "act": "ADMIT", "owner": "gk",
+                      "members": [{"name": "gk", "ns": "baton", "key": key}]}, gk)
+        self.run_b("pin", e["hash"])
+        r = self.verify()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("must link the dissolved one", r.stdout)
+        self.assertIn("dissolved", self.run_b("members").stdout)
 
     def test_charter_again_after_a_dissolve(self):
         self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "era 1")
@@ -3242,7 +3251,7 @@ class Recharter(BatonCase):
                   "members": [{"name": "forge", "ns": "baton", "key": key}]}, forge)
         r = self.verify()
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("NOT PINNED", r.stdout)
+        self.assertIn("IGNORED", r.stdout)  # no prev_charter, and not pinned
         self.assertIn("dissolved", self.run_b("members").stdout)
 
     def test_three_eras(self):
