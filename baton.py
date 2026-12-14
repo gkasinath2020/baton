@@ -581,7 +581,7 @@ class Verifier:
                     t = line.strip()
                     if not t or t.startswith("#"):
                         continue
-                    if set(t.split()) & {k.split()[1] for k in retired}:
+                    if set(t.split()) & {k.split()[-1] for k in retired}:
                         continue
                     kept.append(t)
             if not kept:

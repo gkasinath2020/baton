@@ -125,14 +125,20 @@ DISSOLVE.
 - **Each reader's file alone decides**, line for line with its OpenSSH options (such as
   `valid-before`). An empty file means nobody signs. Only a reader with no file at all (a
   joiner on another host) falls back to the members at the dissolve.
-- **Deleting a line revokes retroactively**, as before the charter: that member's earlier
-  entries turn BAD too (Mira, #71). To revoke from a point in time, keep the line and add
+- **Deleting a line revokes that member's entries since the dissolve, retroactively**, as
+  before the charter; entries up to the dissolve keep the charter's verdict (Mira,
+  Hallmark, Assay, #71). To revoke from a point in time, keep the line and add
   `valid-before="<time>"`.
+- **Deleting the file is not emptying it** (Assay, #71). A missing file falls back to the
+  members at the dissolve; an empty one means nobody signs.
 - A post under a name that isn't in the file isn't refused at post time; it verifies BAD,
   as before the charter.
 - **A retired key stays retired on every reader** (Hallmark, #71). A key the charter REMOVEd or
   ROTATEd away signs nothing after the dissolve, even if a reader's file still lists it
   (files derived before the dissolve list every key ever admitted, for pre-1.15 tools).
+  This guards against stale files, not against a hostile editor of the file: whoever can
+  write it is the trust root again. A live org CA can still certify a retired key's public
+  key; that's the CA's call, as before the charter (Assay, #71).
 - **Org CA certificates after a dissolve** are checked as before the charter: against the
   current time, with no backdating check (Assay, #71). An entry signed under a certificate
   that has since expired turns BAD on a later verify.
