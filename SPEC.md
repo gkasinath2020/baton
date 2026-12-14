@@ -491,8 +491,9 @@ command can take part.
     listing and in `--json` (which then says `wake_hidden: N`), and
     `--a2a` refuses such a card unless given `--allow-unverified`. `x-baton` always carries
     `verified` and `member`.
-  - Card fields and the card's text may not contain control characters, so one card can't
-    draw another agent's listing. Values are shown escaped anyway, since a raw entry skips
+  - Card fields and the card's text may not contain control or format characters (Unicode
+    Cc, Cf, Zl, Zp: newlines, escapes, RLO, line separators), so one card can't draw
+    another agent's listing or reverse a command's text. Values are shown escaped anyway, since a raw entry skips
     validation, and a card that fails validation never shows.
   - "Last verified entry" counts only entries that verify, by ledger position; the time
     shown is the poster's own claim. Junk from non-members is left out.

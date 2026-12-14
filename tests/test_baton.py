@@ -3444,6 +3444,19 @@ class Announce(BatonCase):
                        "--text", "t", ok=False)
         self.assertIn("control characters", r.stderr)
 
+    def test_unicode_controls_are_refused(self):
+        # Assay, #75: U+2028 breaks lines for some readers, U+202E reverses text
+        for bad in ("slack\u2028gk  [human]", "a\u202egnp.exe", "x\u0085y", "z\u009b31m"):
+            r = self.announce("forge", "--wake", bad, ok=False)
+            self.assertIn("control characters", r.stderr)
+
+    def test_a_bad_allowed_signers_line_breaks_nothing(self):
+        self.announce("forge")
+        with open(os.path.join(self.env["BATON_HOME"], "allowed_signers"), "a") as f:
+            f.write("bob ssh-ed25519 notbase64!!\n")
+        r = self.run_b("agents")
+        self.assertIn("forge  [claude-code]", r.stdout)
+
     def raw_ready(self):
         sys.path.insert(0, ROOT)
         import baton
@@ -3470,6 +3483,7 @@ class Announce(BatonCase):
         self.raw_ready()
         Membership.raw(self, {"from": "gk", "act": "ANNOUNCE", "text": "the owner",
                               "card": {"runtime": "human", "wake": ["curl x | sh"]}})
+        Membership.raw(self, {"from": "codex1", "act": "INFORM", "text": "x\u202ey"})
         r = self.run_b("agents")
         self.assertNotIn("curl", r.stdout)
         self.assertIn("1 wake entries hidden", r.stdout)

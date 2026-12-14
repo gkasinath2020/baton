@@ -508,6 +508,16 @@ class Verifier:
         return cur
 
     def check(self, e):
+        """Cached per ledger entry (Assay, #75: views call this for every entry)."""
+        seq = e.get("seq")
+        if isinstance(seq, int) and 0 < seq <= len(self.entries) and \
+                self.entries[seq - 1] is e:
+            if seq not in self._good:
+                self._good[seq] = self._check(e)
+            return self._good[seq]
+        return self._check(e)
+
+    def _check(self, e):
         """True/False for a signed entry; None if unsigned (False on a chartered ledger)."""
         c = self.charter or self.past_charter
         if self.after_dissolve(e):
@@ -2332,6 +2342,13 @@ def _warn_interested_relay(a):
 
 
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def unsafe_char(ch):
+    """A character that can draw or reorder text: ASCII and C1 controls, format characters
+    such as RLO (Trojan Source), line and paragraph separators (Assay, #75)."""
+    import unicodedata
+    return unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
 _POST_PARSER = []  # the post subcommand's parser, so 'announce' builds a post the same way
 SKILL_ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}$")
 
@@ -2348,7 +2365,7 @@ def card_problems(e):
             if isinstance(c.get("wake"), list) else []
         strings += [str(x.get(k, "")) for x in c.get("skills", []) if isinstance(x, dict)
                     for k in ("id", "description")] if isinstance(c.get("skills"), list) else []
-    if any(CONTROL.search(t) for t in strings):
+    if any(unsafe_char(ch) for t in strings for ch in t):
         raise BatonError("a card and its text may not contain control characters (newlines, "
                          "escapes): one card must not draw another agent's listing (Assay, #75)")
     if e["to"] != ["*"] or e.get("re"):
@@ -2383,6 +2400,18 @@ def card_problems(e):
         "runtime", "skills", "wake", "host", "org", "version", "operator"}
     if extra:
         raise BatonError(f"unknown card fields: {', '.join(sorted(extra))}")
+
+
+def signer_names(path):
+    """Names in an allowed_signers file, skipping lines that don't parse (Assay, #75: a
+    hand-edited bad line mustn't crash 'baton agents' when verify tolerates it)."""
+    out = set()
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            t = line.strip()
+            if t and not t.startswith("#"):
+                out.update(n for n in t.split()[0].split(",") if NAME.match(n))
+    return out
 
 
 def card_ok(e):
@@ -2429,9 +2458,10 @@ def agent_cards(entries):
             best[e["from"]] = (e, ok)
     listed = None
     if v.charter is None:
-        names = {m["name"] for m in signers_file_members(signers_path())} \
-            if os.path.exists(signers_path()) else None
-        listed = names
+        if os.path.exists(signers_path()):
+            listed = signer_names(signers_path())
+        elif v.dissolved is not None:  # Mira, #75: the same fallback signing uses
+            listed = {n for (n, _), r in v.state.items() if r["key"]}
     def member(n):
         if v.charter is not None:
             return v.can_sign(n, NAMESPACE)
@@ -2481,7 +2511,7 @@ def cmd_announce(a):
 
 def _shown(x):
     """A stored value, as text that can't draw anything else (raw entries skip validation)."""
-    return CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", str(x))
+    return "".join(f"\\u{ord(ch):04x}" if unsafe_char(ch) else ch for ch in str(x))
 
 
 def cmd_agents(a):
