@@ -2146,7 +2146,8 @@ class CaCannotImpersonate(BatonCase):
             {"name": "eve", "ns": "baton", "key": " ".join(mpub[:2])}]}, evil + "-cert.pub")
         out = self.run_b("verify", ok=False).stdout
         self.assertIn(f"IGNORED: #{bad['seq']}", out)
-        self.assertNotIn("eve", self.run_b("members").stdout)
+        # Assay: match the member line, not a substring: a random fingerprint can hold "eve"
+        self.assertNotRegex(self.run_b("members").stdout, r"(?m)^\s+eve\b")
 
     def test_a_ca_cert_for_an_explicit_member_signs_nothing(self):
         self.run_b("admit", "--as", "gk", "--name", "acme-*", "--ca", "--key", self.ca + ".pub")
@@ -3049,7 +3050,7 @@ class Dissolve(BatonCase):
         self.run_b("remove", "--as", "gk", "--name", "assay", "--text", "left")
         self.dissolve()
         signers = open(os.path.join(self.env["BATON_HOME"], "allowed_signers")).read()
-        self.assertNotIn("assay", signers)
+        self.assertNotRegex(signers, r"(?m)^assay\b")  # whole line: keys are base64
         self.assertIn("forge", signers)
         e = self.raw({"from": "assay", "act": "INFORM", "text": "back?"},
                      os.path.join(self.keys, "assay"))
