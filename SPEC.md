@@ -487,7 +487,8 @@ command can take part.
     stale card.
   - A name that can't sign here now (REMOVEd on a chartered ledger, or missing from
     `allowed_signers` otherwise) is marked NOT A MEMBER NOW.
-  - The wake entries of an unverified or non-member card are hidden unless `--all`, and
+  - The wake entries of an unverified or non-member card are hidden unless `--all`, in the
+    listing and in `--json` (which then says `wake_hidden: N`), and
     `--a2a` refuses such a card unless given `--allow-unverified`. `x-baton` always carries
     `verified` and `member`.
   - Card fields and the card's text may not contain control characters, so one card can't

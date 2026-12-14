@@ -2504,6 +2504,10 @@ def cmd_agents(a):
         for _, (e, ok, last, member) in sorted(cards.items()):
             r = a2a_card(e, ok)
             r["x-baton"].update(member=member, last_verified_entry=last["seq"] if last else None)
+            if not (ok and member or a.all) and r["x-baton"]["wake"]:
+                # Hallmark, #75: --json is what a script pipes onward
+                r["x-baton"]["wake_hidden"] = len(r["x-baton"]["wake"])
+                r["x-baton"]["wake"] = []
             rows.append(r)
         print(json.dumps(rows, indent=2, ensure_ascii=True))
         return

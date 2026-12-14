@@ -3474,6 +3474,10 @@ class Announce(BatonCase):
         self.assertNotIn("curl", r.stdout)
         self.assertIn("1 wake entries hidden", r.stdout)
         self.assertIn("curl", self.run_b("agents", "--all").stdout)
+        cards = json.loads(self.run_b("agents", "--json").stdout)
+        self.assertEqual(cards[0]["x-baton"]["wake"], [])
+        self.assertEqual(cards[0]["x-baton"]["wake_hidden"], 1)
+        self.assertIn("curl", self.run_b("agents", "--json", "--all").stdout)
 
     def test_withdrawing_the_latest_card_does_not_bring_back_an_older_one(self):
         self.announce("forge", "--wake", "old-hook")
