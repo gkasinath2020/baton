@@ -3085,6 +3085,38 @@ class Dissolve(BatonCase):
                      os.path.join(self.keys, "assay"))
         self.assertIn(f"[{e['seq']}]", self.verify().stdout)
 
+    def test_an_empty_file_revokes_everyone(self):
+        # Hallmark, #71: a file that exists decides alone, even with no member lines
+        self.dissolve()
+        with open(os.path.join(self.env["BATON_HOME"], "allowed_signers"), "w") as f:
+            f.write("# owner revoked everyone\n")
+        e = self.raw({"from": "forge", "act": "INFORM", "text": "still?"},
+                     os.path.join(self.keys, "forge"))
+        self.assertIn(f"[{e['seq']}]", self.verify().stdout)
+
+    def test_line_options_in_the_file_are_honoured(self):
+        # Hallmark, #71: valid-before on a line still applies after a dissolve
+        self.dissolve()
+        path = os.path.join(self.env["BATON_HOME"], "allowed_signers")
+        lines = [l.replace('namespaces="baton"', 'namespaces="baton",valid-before="20200101"')
+                 if l.startswith("forge ") else l for l in open(path)]
+        with open(path, "w") as f:
+            f.writelines(lines)
+        self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "fine")
+        e = self.raw({"from": "forge", "act": "INFORM", "text": "expired line"},
+                     os.path.join(self.keys, "forge"))
+        r = self.verify()
+        self.assertIn(f"1 BAD [{e['seq']}]", r.stdout)
+
+    def test_a_malformed_line_in_the_file_breaks_nothing(self):
+        # Assay, #71: before the charter, ssh-keygen tolerated a bad line; so do we
+        self.dissolve()
+        with open(os.path.join(self.env["BATON_HOME"], "allowed_signers"), "a") as f:
+            f.write('oops namespaces="baton" ssh-ed25519 not-base64\n')
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "after")
+        r = self.verify()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_members_still_sign_without_a_local_allowed_signers(self):
         # a reader on another host has no allowed_signers of its own
         self.dissolve()

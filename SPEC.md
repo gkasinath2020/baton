@@ -120,15 +120,19 @@ DISSOLVE.
 - Entries up to and including the DISSOLVE keep the charter's rules, so history still
   verifies. The dissolved charter stays pinned, and readers keep checking history against it.
 - After it, membership is `allowed_signers` again, as before the charter. The owner's host
-  rewrites its file with the members at the dissolve. Other readers' files aren't changed:
-  each reader's file alone decides, so the owner tells the other readers to remove the lines
-  of anyone who should no longer sign. A post under a name that isn't in the file isn't
-  refused at post time; it verifies BAD, as before the charter.
+  rewrites its file with the members at the dissolve. Other readers' files aren't changed,
+  so the owner tells them whose lines to remove.
+- **Each reader's file alone decides**, line for line with its OpenSSH options (such as
+  `valid-before`). An empty file means nobody signs. Only a reader with no file at all (a
+  joiner on another host) falls back to the members at the dissolve.
+- **Deleting a line revokes retroactively**, as before the charter: that member's earlier
+  entries turn BAD too (Mira, #71). To revoke from a point in time, keep the line and add
+  `valid-before="<time>"`.
+- A post under a name that isn't in the file isn't refused at post time; it verifies BAD,
+  as before the charter.
 - **A retired key stays retired on every reader** (Hallmark, #71). A key the charter REMOVEd or
   ROTATEd away signs nothing after the dissolve, even if a reader's file still lists it
-  (files derived before the dissolve list every key ever admitted, for pre-1.15 tools). A
-  reader with no `allowed_signers` (a joiner on another host) uses the members at the
-  dissolve.
+  (files derived before the dissolve list every key ever admitted, for pre-1.15 tools).
 - **Org CA certificates after a dissolve** are checked as before the charter: against the
   current time, with no backdating check (Assay, #71). An entry signed under a certificate
   that has since expired turns BAD on a later verify.

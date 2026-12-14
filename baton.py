@@ -120,6 +120,8 @@ TOUCHES = {
         "check_sig": "a temporary file holding the signature, in a private temp directory",
         "_file": "allowed_signers files derived from the ledger's membership, in a private "
                  "temp directory (#25)",
+        "after_dissolve_file": "after a DISSOLVE, a copy of allowed_signers minus retired keys, "
+                               "in the same private temp directory",
         "set_pin": "$BATON_WITNESS/<ledger id>/charter: the charter hash this reader trusts",
         "reject_charter": "$BATON_WITNESS/<ledger id>/rejected-charters (append only)",
         "write_signers": "$BATON_HOME/allowed_signers, rewritten from the ledger's membership "
@@ -509,8 +511,8 @@ class Verifier:
         if self.after_dissolve(e):
             if not e.get("sig"):
                 return check_sig(e)
-            signers = self.after_dissolve_signers()
-            return check_sig(e, self._file(signers)) if signers else False
+            path = self.after_dissolve_file()
+            return check_sig(e, path) if path else False
         if c is None:
             return check_sig(e)
         if e is c:
@@ -557,26 +559,41 @@ class Verifier:
     def after_dissolve(self, e):
         return self.dissolved is not None and e["seq"] > self.dissolved["seq"]
 
-    def after_dissolve_signers(self):
-        """Who signs after a DISSOLVE. allowed_signers is the trust root again, minus every
-        key the charter retired (Hallmark, #71): another host's file was derived before the
-        dissolve and lists every key ever admitted, so a REMOVEd or ROTATEd-away (perhaps
-        leaked) key must not sign again, whatever the file says. A reader with no file
-        (a joiner on another host) uses the members at the dissolve."""
+    def after_dissolve_file(self):
+        """The allowed_signers that decides after a DISSOLVE, or None if nobody may sign.
+        This reader's file, line for line (options such as valid-before kept), minus every
+        line for a key the charter retired (Hallmark, #71): another host's file was derived
+        before the dissolve and lists every key ever admitted, so a REMOVEd or ROTATEd-away
+        (perhaps leaked) key must not sign again. A file that exists decides alone, even if
+        it's empty. A reader with no file (a joiner on another host) uses the members at
+        the dissolve."""
         if getattr(self, "_after", None) is None:
             live = {r["key"] for r in self.state.values() if r["key"]}
             retired = {r["key"] for _, st in self._versions for r in st.values()
                        if r["key"] and r["key"] not in live}
-            listed = signers_file_members(signers_path())
-            if not listed:
-                out = {k: r for k, r in self.state.items() if r["key"]}
-            else:
-                out = {}
-                for m in listed:
-                    if m["key"] not in retired:
-                        out[(m["name"], m["ns"])] = {"key": m["key"], "ca": bool(m.get("ca"))}
-            self._after = out
-        return self._after
+            if not os.path.exists(signers_path()):
+                members = {k: r for k, r in self.state.items() if r["key"]}
+                self._after = self._file(members) if members else ""
+                return self._after or None
+            kept = []
+            with open(signers_path(), encoding="utf-8") as f:
+                for line in f:
+                    t = line.strip()
+                    if not t or t.startswith("#"):
+                        continue
+                    if set(t.split()) & {k.split()[1] for k in retired}:
+                        continue
+                    kept.append(t)
+            if not kept:
+                self._after = ""
+                return None
+            if self._tmp is None:
+                self._tmp = tempfile.TemporaryDirectory()
+            path = os.path.join(self._tmp.name, "after-dissolve")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(kept) + "\n")
+            self._after = path
+        return self._after or None
 
     def members(self, at=None):
         return self.state if at is None else self.state_for(at + 1)
@@ -598,7 +615,12 @@ _VERIFIERS = {}
 
 def verifier(entries):
     """A Verifier for this exact ledger state, built once per (length, head)."""
-    k = (os.path.realpath(home()), get_pin(),
+    try:  # Assay, #71: after a dissolve the file is the root again, so an edit counts
+        st = os.stat(signers_path())
+        sig_file = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig_file = None
+    k = (os.path.realpath(home()), get_pin(), sig_file,
          hashlib.sha256("".join(entry_hash(e) for e in entries).encode()).hexdigest())
     if k not in _VERIFIERS:
         _VERIFIERS.clear()
