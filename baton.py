@@ -36,7 +36,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.23.0"
+__version__ = "1.24.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -124,7 +124,9 @@ TOUCHES = {
                  "temp directory (#25)",
         "after_dissolve_file": "after a DISSOLVE, a copy of allowed_signers minus retired keys, "
                                "in the same private temp directory",
-        "set_pin": "$BATON_WITNESS/<ledger id>/charter: the charter hash this reader trusts",
+        "set_pin": "$BATON_WITNESS/<ledger id>/charter: the charter hashes this reader trusts, "
+                   "one per era (#73)",
+        "forget_pin": "$BATON_WITNESS/<ledger id>/charter: drops one pin ('baton pin --forget')",
         "reject_charter": "$BATON_WITNESS/<ledger id>/rejected-charters (append only)",
         "write_signers": "$BATON_HOME/allowed_signers, rewritten from the ledger's membership "
                          "after a charter, admit, remove or rotate (for older tools)",
@@ -404,37 +406,37 @@ class Verifier:
     """Signature checks for one ledger. Unchartered: the allowed_signers file, as before.
     Chartered (#25): entry N against the membership recorded by valid admin entries before
     N, so a key added to the file by hand signs nothing, a removed key signs nothing after
-    its REMOVE, and past entries stay valid. Entries before the charter are checked against
-    the charter's membership. Invalid admin entries change nothing and are listed in
-    ``ignored``; on a chartered ledger an unsigned entry is BAD."""
+    its REMOVE, and past entries stay valid. Entries before the first charter are checked
+    against its membership. Invalid admin entries change nothing and are listed in
+    ``ignored``; on a chartered ledger an unsigned entry is BAD.
+
+    Eras (#73, GK 14 Dec: every step a two-way door). A valid DISSOLVE by the owner ends a
+    charter; entries after it go back to allowed_signers (minus retired keys) until a new
+    charter, pinned by this reader, starts the next era. ``charter`` is the charter in force
+    now (None after a dissolve), ``past_charter`` the last dissolved one."""
 
     def __init__(self, entries, assume_pin=None):
         self.assume_pin = assume_pin
         self.rejected = []
-        self.entries, self.charter, self.owner = entries, None, None
-        # GK, 14 Dec: every step a two-way door. A valid DISSOLVE by the owner ends the
-        # charter: entries up to it keep the charter's rules, later ones go back to
-        # allowed_signers. Afterwards ``charter`` is None and ``past_charter`` keeps it.
-        self.dissolved, self.past_charter = None, None
+        self.entries = entries
+        self.eras = []  # {"charter", "owner", "versions": [(seq, state)], "dissolved"}
         self.pinned_now = False
         self.unconfirmed = None
         self.ignored = {}  # seq -> why an admin entry was ignored
         self._tmp = None
-        self._versions = []  # (seq, state): state in force AFTER entry seq
         self._good = {}
-        state = None
         for e in entries:
             if e["act"] not in ADMIN_ACTS:
-                continue
-            if self.dissolved is not None:
-                self.ignored[e["seq"]] = (f"the charter was dissolved at #{self.dissolved['seq']}"
-                                          "; chartering again isn't supported yet")
                 continue
             if e.get("via"):  # Forge, #61: an app key never changes membership
                 self.ignored[e["seq"]] = "posted by an app (via); membership is CLI-only"
                 continue
-            if self.charter is None:
+            cur = self.eras[-1] if self.eras else None
+            if cur is None or cur["dissolved"] is not None:
                 why = charter_problems(e)
+                if why and cur is not None:
+                    why = (f"the charter was dissolved at #{cur['dissolved']['seq']}; only a "
+                           "new charter changes membership now")
                 if not why:
                     new, why = apply_admin({}, e, e["owner"])
                 if not why and check_sig(
@@ -451,37 +453,42 @@ class Verifier:
                 if why:
                     self.ignored[e["seq"]] = why
                     continue
-                self.charter, self.owner, state = e, e["owner"], new
-                self._versions.append((e["seq"], new))
+                self.eras.append({"charter": e, "owner": e["owner"],
+                                  "versions": [(e["seq"], new)], "dissolved": None})
                 continue
-            new, why = apply_admin(state, e, self.owner)
+            new, why = apply_admin(cur["versions"][-1][1], e, cur["owner"])
             if not why and self.check(e) is not True:
                 why = "not signed by a key the ledger admitted"
             if why:
                 self.ignored[e["seq"]] = why
                 continue
-            state = new
-            self._versions.append((e["seq"], new))
+            cur["versions"].append((e["seq"], new))
             if e["act"] == "DISSOLVE":
-                self.dissolved = e
-        self.state = state
-        if self.dissolved is not None:
-            self.past_charter, self.charter = self.charter, None
+                cur["dissolved"] = e
+        last = self.eras[-1] if self.eras else None
+        self.dissolved = last["dissolved"] if last else None
+        self.charter = last["charter"] if last and not self.dissolved else None
+        self.past_charter = last["charter"] if self.dissolved else None
+        self.owner = last["owner"] if last else None
+        self.state = last["versions"][-1][1] if last else None
+        self._versions = last["versions"] if last else []
 
     def _anchor_problem(self, e):
         """Assay, #61: a charter vouches for itself, and a charter signed by a key already in
         allowed_signers still lets that one member make itself owner and remap others'
         keys. So a charter is in force for a reader only if that reader pinned its hash,
-        received from the owner out of band. Unpinned, the ledger keeps the old rules."""
-        pin = self.assume_pin or get_pin()
-        if pin == e["hash"]:
+        received from the owner out of band. Unpinned, the ledger keeps the old rules.
+        A reader keeps every charter it pinned (#73), one per era."""
+        pins = get_pins() | ({self.assume_pin} if self.assume_pin else set())
+        if e["hash"] in pins:
             return None
         if e["hash"] in rejected_charters():  # Hallmark, #64: "not ours"
             self.rejected.append(e)
             return "rejected by this reader ('baton pin --reject')"
         self.unconfirmed = e
-        if pin:
-            return f"charter {e['hash'][:16]} is not the one this reader pinned ({pin[:16]})"
+        if pins and not self.eras:
+            return (f"charter {e['hash'][:16]} is not the one this reader pinned "
+                    f"({get_pin()[:16]})")
         return (f"charter by {e['owner']} is not pinned here: if it is genuine, confirm its "
                 f"hash with the owner and run 'baton pin {e['hash']}'")
 
@@ -497,10 +504,26 @@ class Verifier:
                 f.write(key)
         return path
 
+    def era_for(self, seq):
+        """(era, mode) that governs entry ``seq``: mode "charter" (the era's membership;
+        before the first charter, the first charter's) or "after" (between that era's
+        DISSOLVE and the next charter: allowed_signers minus retired keys); None if the
+        ledger never had a charter in force here."""
+        for i, era in enumerate(self.eras):
+            nxt = self.eras[i + 1]["charter"]["seq"] if i + 1 < len(self.eras) else None
+            if nxt is None or seq < nxt:
+                d = era["dissolved"]
+                return era, ("after" if d is not None and seq > d["seq"] else "charter")
+        return None
+
     def state_for(self, seq):
         """The membership that governs entry ``seq`` (before the charter: the charter's)."""
-        cur = self._versions[0][1] if self._versions else None
-        for vseq, st in self._versions:
+        found = self.era_for(seq)
+        if found is None:
+            return None
+        versions = found[0]["versions"]
+        cur = versions[0][1]
+        for vseq, st in versions:
             if vseq < seq:
                 cur = st
             else:
@@ -508,7 +531,9 @@ class Verifier:
         return cur
 
     def check(self, e):
-        """Cached per ledger entry (Assay, #75: views call this for every entry)."""
+        """Cached per ledger entry (Assay, #75: views call this for every entry). Foreign
+        entry objects (drafts, other loads) are checked uncached, by design; entries are
+        never mutated after load."""
         seq = e.get("seq")
         if isinstance(seq, int) and 0 < seq <= len(self.entries) and \
                 self.entries[seq - 1] is e:
@@ -519,14 +544,16 @@ class Verifier:
 
     def _check(self, e):
         """True/False for a signed entry; None if unsigned (False on a chartered ledger)."""
-        c = self.charter or self.past_charter
-        if self.after_dissolve(e):
+        found = self.era_for(e["seq"]) if isinstance(e.get("seq"), int) else None
+        if found is None:
+            return check_sig(e)
+        era, mode = found
+        if mode == "after":
             if not e.get("sig"):
                 return check_sig(e)
-            path = self.after_dissolve_file()
+            path = self.after_dissolve_file(era)
             return check_sig(e, path) if path else False
-        if c is None:
-            return check_sig(e)
+        c = era["charter"]
         if e is c:
             return True
         st = self.state_for(e["seq"])
@@ -557,36 +584,43 @@ class Verifier:
         """Hallmark, #62: on a pinned charter, an entry under a name that isn't a member
         when it was appended is junk anyone with write access could add (D16): listed, not
         a failure. A bad signature under a member's name stays BAD: that's a forgery."""
-        c = self.charter or self.past_charter
-        if c is None or e["seq"] <= c["seq"] or e["act"] in ADMIN_ACTS \
-                or self.after_dissolve(e):
+        found = self.era_for(e["seq"])
+        if found is None or found[1] == "after" or e["act"] in ADMIN_ACTS \
+                or e["seq"] <= found[0]["charter"]["seq"]:
             return False
         st = self.state_for(e["seq"])
         if not st or any(signers_for(st, e["from"], ns) for ns in NAMESPACES):
             return False
         # Assay, #62: a name that was ever admitted (now a tombstone) is not junk: an entry
-        # under it after its REMOVE is a forgery or a revoked key at work, so it stays BAD
-        return not any(n == e["from"] for (n, _) in st)
+        # under it after its REMOVE is a forgery or a revoked key at work, so it stays BAD.
+        # #73: "ever" spans earlier eras too: a name left out of a new charter is retired.
+        upto = self.eras[:self.eras.index(found[0]) + 1]
+        return not any(n == e["from"] for era in upto for _, s in era["versions"]
+                       for (n, _) in s)
 
     def after_dissolve(self, e):
-        return self.dissolved is not None and e["seq"] > self.dissolved["seq"]
+        found = self.era_for(e["seq"])
+        return found is not None and found[1] == "after"
 
-    def after_dissolve_file(self):
-        """The allowed_signers that decides after a DISSOLVE, or None if nobody may sign.
-        This reader's file, line for line (options such as valid-before kept), minus every
-        line for a key the charter retired (Hallmark, #71): another host's file was derived
-        before the dissolve and lists every key ever admitted, so a REMOVEd or ROTATEd-away
-        (perhaps leaked) key must not sign again. A file that exists decides alone, even if
-        it's empty. A reader with no file (a joiner on another host) uses the members at
-        the dissolve."""
-        if getattr(self, "_after", None) is None:
-            live = {r["key"] for r in self.state.values() if r["key"]}
-            retired = {r["key"] for _, st in self._versions for r in st.values()
+    def after_dissolve_file(self, era=None):
+        """The allowed_signers that decides after an era's DISSOLVE, or None if nobody may
+        sign. This reader's file, line for line (options such as valid-before kept), minus
+        every line for a key any charter up to that one retired (Hallmark, #71): another
+        host's file was derived before the dissolve and lists every key ever admitted, so a
+        REMOVEd or ROTATEd-away (perhaps leaked) key must not sign again. A file that exists
+        decides alone, even if it's empty. A reader with no file (a joiner on another host)
+        uses the members at the dissolve."""
+        era = era or self.eras[-1]
+        if era.get("_after") is None:
+            final = era["versions"][-1][1]
+            live = {r["key"] for r in final.values() if r["key"]}
+            upto = self.eras[:self.eras.index(era) + 1]
+            retired = {r["key"] for x in upto for _, st in x["versions"] for r in st.values()
                        if r["key"] and r["key"] not in live}
             if not os.path.exists(signers_path()):
-                members = {k: r for k, r in self.state.items() if r["key"]}
-                self._after = self._file(members) if members else ""
-                return self._after or None
+                members = {k: r for k, r in final.items() if r["key"]}
+                era["_after"] = self._file(members) if members else ""
+                return era["_after"] or None
             kept = []
             with open(signers_path(), encoding="utf-8") as f:
                 for line in f:
@@ -597,15 +631,15 @@ class Verifier:
                         continue
                     kept.append(t)
             if not kept:
-                self._after = ""
+                era["_after"] = ""
                 return None
             if self._tmp is None:
                 self._tmp = tempfile.TemporaryDirectory()
-            path = os.path.join(self._tmp.name, "after-dissolve")
+            path = os.path.join(self._tmp.name, f"after-dissolve-{era['charter']['seq']}")
             with open(path, "w", encoding="utf-8") as f:
                 f.write("\n".join(kept) + "\n")
-            self._after = path
-        return self._after or None
+            era["_after"] = path
+        return era["_after"] or None
 
     def members(self, at=None):
         return self.state if at is None else self.state_for(at + 1)
@@ -632,7 +666,7 @@ def verifier(entries):
         sig_file = (st.st_mtime_ns, st.st_size)
     except OSError:
         sig_file = None
-    k = (os.path.realpath(home()), get_pin(), sig_file,
+    k = (os.path.realpath(home()), tuple(_pin_lines()), sig_file,
          hashlib.sha256("".join(entry_hash(e) for e in entries).encode()).hexdigest())
     if k not in _VERIFIERS:
         _VERIFIERS.clear()
@@ -698,39 +732,67 @@ def pin_path():
     return os.path.join(witness_dir(), ledger_id(), "charter")
 
 
-def get_pin():
+def _pin_lines():
     try:
         with open(pin_path(), encoding="utf-8") as f:
-            return f.read().strip() or None
+            return [x.strip() for x in f if x.strip()]
     except FileNotFoundError:
-        return None
+        return []
+
+
+def get_pin():
+    """The charter this reader pinned last, or None."""
+    lines = _pin_lines()
+    return lines[-1] if lines else None
+
+
+def get_pins():
+    """Every charter this reader pinned: one per era after a re-charter (#73)."""
+    return set(_pin_lines())
+
+
+def forget_pin(h):
+    """Drop one pin (#73: pins accumulate, so a mistaken one must be removable)."""
+    lines = _pin_lines()
+    if h not in lines:
+        raise BatonError(f"{h[:16]} is not pinned here ({pin_path()})")
+    lines.remove(h)
+    tmp = pin_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("".join(x + "\n" for x in lines))
+    os.replace(tmp, pin_path())
 
 
 def set_pin(h):
-    """Record the charter hash this reader trusts, outside the ledger directory (#25)."""
+    """Record a charter hash this reader trusts, outside the ledger directory (#25). Earlier
+    pins are kept (#73): after a DISSOLVE and a new charter, history in each era still
+    checks against the charter of its era."""
     if not re.match(r"^[0-9a-f]{64}$", h or ""):
         raise BatonError("a charter pin is the charter entry's full 64-hex hash")
     os.makedirs(os.path.dirname(pin_path()), exist_ok=True)
+    lines = [x for x in _pin_lines() if x != h] + [h]
     tmp = pin_path() + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        f.write(h + "\n")
+        f.write("\n".join(lines) + "\n")
     os.replace(tmp, pin_path())
 
 
 def pin_error(v):
     """Why this ledger's charter can't be trusted here, or None. Nothing is ever pinned
     implicitly: an unpinned charter simply isn't in force (Verifier.unconfirmed)."""
-    pin = get_pin()
-    if v.charter is None and v.past_charter is not None and pin == v.past_charter["hash"]:
-        return None  # a dissolved charter this reader pinned: history checks against it
-    if v.charter is None:
-        return (f"this reader pinned charter {pin[:16]}, but the ledger has no valid charter"
-                if pin else None)
-    if pin is None:
+    pins = _pin_lines()
+    if not pins:
         return None
-    if pin != v.charter["hash"]:
-        return (f"charter #{v.charter['seq']} is {v.charter['hash'][:16]}, but this reader "
-                f"pinned {pin[:16]}: a different membership root (wrong ledger, or rewritten)")
+    if not v.eras:
+        return f"this reader pinned charter {pins[-1][:16]}, but the ledger has no valid charter"
+    # #73: pins accumulate, one per era. Every pin must be a charter in force here, so a
+    # wrong or stale pin (another ledger, a rewrite) still fails verify, as it did before.
+    valid = {era["charter"]["hash"] for era in v.eras}
+    for h in pins:
+        if h not in valid:
+            return (f"this reader pinned charter {h[:16]}, but no charter in force on this "
+                    "ledger has that hash: a different membership root (wrong ledger, or "
+                    f"rewritten). If the pin was a mistake: baton pin --forget {h}")
     return None
 
 
@@ -749,7 +811,7 @@ def write_signers(entries):
     if v.charter is None:
         return
     seen, lines = set(), []
-    for _, st in v._versions:
+    for _, st in [x for era in v.eras for x in era["versions"]]:
         for line in signers_text(st).splitlines():
             if line not in seen:
                 seen.add(line)
@@ -1082,10 +1144,10 @@ def admin_problems(e, entries):
     if e["act"] not in ADMIN_ACTS:
         raise BatonError(f"members and owner belong on ADMIT, REMOVE or ROTATE, not {e['act']}")
     v = verifier(entries)
-    if v.dissolved is not None:
+    if v.dissolved is not None and not e.get("owner"):
         raise BatonError(f"{e['act']} refused: the charter was dissolved at "
-                         f"#{v.dissolved['seq']}, and chartering again isn't supported yet. "
-                         f"Members are whoever is in {signers_path()} again")
+                         f"#{v.dissolved['seq']}. Members are whoever is in {signers_path()} "
+                         "again; 'baton charter' starts a new era (#73)")
     if v.charter is None:
         why = charter_problems(e)
         if not why:
@@ -2752,8 +2814,9 @@ def cmd_charter(a):
     if v0.charter is not None:
         raise BatonError("this ledger already has a charter; see 'baton members'")
     if v0.dissolved is not None:
-        raise BatonError(f"this ledger's charter was dissolved at #{v0.dissolved['seq']}; "
-                         "chartering again isn't supported yet")
+        print(f"note: charter #{v0.past_charter['seq']} was dissolved at "
+              f"#{v0.dissolved['seq']}; this starts a new era (#73). History up to here keeps "
+              "its own rules; every reader pins the new hash too", file=sys.stderr)
     kp = key_path(a.as_)
     if not os.path.exists(kp + ".pub"):
         raise BatonError(f"no key for {a.as_}: run 'baton keygen --as {a.as_}' first")
@@ -2794,8 +2857,9 @@ def cmd_dissolve(a):
         raise BatonError("this ledger has no charter in force to dissolve")
     if not a.yes:
         raise BatonError(f"this ends charter #{v.charter['seq']}: after it, anyone who can "
-                         f"write {signers_path()} can add a key again, and chartering again "
-                         "isn't supported yet. Re-run with --yes to dissolve")
+                         f"write {signers_path()} can add a key again, until someone charters "
+                         "again ('baton charter', a new era that every reader pins). Re-run "
+                         "with --yes to dissolve")
     e = _admin_entry(a, "DISSOLVE", [])
     del e["members"]
     _post_admin(e, entries)
@@ -2916,12 +2980,19 @@ def cmd_pin(a):
         print(f"rejected charter {a.hash.strip()[:16]}: this reader ignores it (recorded in "
               f"{rejected_path()})")
         return
+    if a.forget:
+        forget_pin(a.hash.strip().lower())
+        print(f"forgot pin {a.hash.strip()[:16]}; still pinned: "
+              f"{', '.join(x[:16] for x in _pin_lines()) or 'nothing'}")
+        return
     set_pin(a.hash.strip().lower())
     v = verifier(load())
     err = pin_error(v)
     print(f"pinned {a.hash.strip()[:16]} in {pin_path()}"
           + (f"\nWARNING: {err}" if err else
-             f"\nmatches charter #{v.charter['seq']}, owner {v.owner}" if v.charter else
+             f"\nmatches charter #{v.charter['seq']}, owner {v.owner}"
+             + (f" (era {len(v.eras)}: earlier charters stay pinned for their history)"
+                if len(v.eras) > 1 else "") if v.charter else
              f"\nmatches charter #{v.past_charter['seq']}, dissolved at #{v.dissolved['seq']};"
              " history up to it is checked against it" if v.past_charter else
              "\n(the ledger has no charter yet; verify will fail until it does)"))
@@ -3576,6 +3647,8 @@ def main(argv=None):
     s.add_argument("hash")
     s.add_argument("--reject", action="store_true",
                    help="record that this charter is NOT your team's: ignore it (#64)")
+    s.add_argument("--forget", action="store_true",
+                   help="drop a pin made by mistake (pins accumulate, one per charter, #73)")
     s.set_defaults(fn=cmd_pin)
 
     s = sub.add_parser("remote", help="share this ledger through a git remote (D3): "

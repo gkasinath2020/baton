@@ -149,9 +149,29 @@ DISSOLVE.
   Upgrade every reader before relying on a dissolve.
 - Only the owner's signed CLI DISSOLVE counts. Anything else is IGNORED, like any invalid
   membership entry.
-- After a DISSOLVE, readers ignore membership entries, and `charter`, `admit`, `remove` and
-  `rotate` refuse. Chartering the same ledger again isn't built yet. Nothing on the ledger
-  rules it out, so a later release can add it.
+- After a DISSOLVE, readers ignore `admit`, `remove` and `rotate`, and the CLI refuses them;
+  only a new charter changes membership again.
+
+**Chartering again (since 1.24.0, #73).** After a DISSOLVE, `baton charter --as <owner>` starts
+a new **era**. GK decided this ships before anyone dissolves a live ledger (14 Dec).
+- Each era has its own charter, members and owner. Entries before a charter's era follow the
+  rules of the era they were appended in: era 1's charter, the `allowed_signers` interlude
+  after its DISSOLVE, era 2's charter, and so on. History never changes verdict.
+- The new charter takes its members as the first one did: the owner, plus whoever is in the
+  owner's `allowed_signers`, which the DISSOLVE rewrote to the members at the dissolve.
+- **Pins accumulate, one per era.** Every reader runs `baton pin <new hash>`; the earlier pins
+  stay, so history in earlier eras still checks against its charter. Until a reader pins the
+  new charter, it isn't in force for that reader: `verify` fails with NOT PINNED and `post`
+  refuses, as with a first charter. An unpinned charter posted by anyone else changes nothing.
+- Every pin must be a charter in force on the ledger, so a wrong or stale pin (another ledger,
+  a rewrite) still fails `verify`. `baton pin --forget <hash>` drops a pin made by mistake.
+- **A name retired in any era stays retired.** A name admitted in an earlier era but not in the
+  current charter verifies BAD, not junk, as a REMOVEd name does within one era.
+- Re-chartering can be undone the same way: dissolve again, and charter again.
+- **Mixed versions:** a 1.22 or 1.23 reader ignores the new charter and stays on
+  `allowed_signers`. A 1.21 or older reader doesn't know DISSOLVE. And a pin file with several
+  pins reads as a mismatch on 1.23 and older, so verify fails there (fails safe). Upgrade
+  every reader before re-chartering.
 
 What this doesn't do: a ROTATE doesn't prove possession of the new key (a member that rotates
 to someone else's public key only locks itself out). Owner succession and k-of-n admission are

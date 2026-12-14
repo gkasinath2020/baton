@@ -3051,7 +3051,7 @@ class Dissolve(BatonCase):
         self.dissolve()
         signers = open(os.path.join(self.env["BATON_HOME"], "allowed_signers")).read()
         self.assertNotRegex(signers, r"(?m)^assay\b")  # whole line: keys are base64
-        self.assertIn("forge", signers)
+        self.assertRegex(signers, r"(?m)^forge\b")  # Mira, #78: the mirror image
         e = self.raw({"from": "assay", "act": "INFORM", "text": "back?"},
                      os.path.join(self.keys, "assay"))
         self.assertIn(f"[{e['seq']}]", self.verify().stdout)
@@ -3128,11 +3128,104 @@ class Dissolve(BatonCase):
 
     def test_no_membership_entries_after_it(self):
         self.dissolve()
-        r = self.run_b("charter", "--as", "gk", ok=False)
-        self.assertIn("dissolved", r.stderr)
         r = self.run_b("admit", "--as", "gk", "--name", "mira", "--key",
                        os.path.join(self.keys, "forge.pub"), ok=False)
         self.assertIn("dissolved", r.stderr)
+
+
+class Recharter(BatonCase):
+    """#73 (GK, 14 Dec: re-chartering ships before anyone dissolves a live ledger). After a
+    DISSOLVE the owner, or anyone, can charter again: a new era. Each era keeps its own
+    rules, and each reader pins each era's charter."""
+
+    setUp, raw, verify = Membership.setUp, Membership.raw, Membership.verify
+    dissolve = Dissolve.dissolve
+
+    def charters(self):
+        return [e for e in self.ledger() if e.get("owner")]
+
+    def recharter(self, who="gk"):
+        self.dissolve()
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "between")
+        r = self.run_b("charter", "--as", who)
+        self.assertIn("new era", r.stderr)
+        return self.charters()[-1]
+
+    def test_charter_again_after_a_dissolve(self):
+        self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "era 1")
+        c = self.recharter()
+        self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "era 2")
+        r = self.verify()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("0 BAD", r.stdout)
+        m = self.run_b("members").stdout
+        self.assertNotIn("dissolved", m)
+        self.assertIn(f"#{c['seq']}", m)
+        # membership entries work again
+        self.run_b("admit", "--as", "gk", "--name", "mira", "--key",
+                   os.path.join(self.keys, "forge.pub"))
+
+    def test_the_new_charter_governs_after_it(self):
+        self.recharter()
+        self.run_b("keygen", "--as", "mira")  # in allowed_signers, not a member
+        e = self.raw({"from": "mira", "to": ["forge"], "act": "INFORM", "text": "hi"},
+                     os.path.join(self.keys, "mira"))
+        r = self.verify()
+        self.assertIn(f"after the charter (junk", r.stdout)  # listed, never counted good
+        self.assertIn(f"[{e['seq']}]", r.stdout)
+        self.assertNotIn("mira", self.run_b("members").stdout)
+
+    def test_a_removed_member_stays_out_of_the_next_era(self):
+        self.run_b("remove", "--as", "gk", "--name", "assay", "--text", "left")
+        self.recharter()
+        self.assertNotRegex(self.run_b("members").stdout, r"(?m)^\s+assay\b")
+        self.raw({"from": "assay", "to": ["forge"], "act": "INFORM", "text": "back?"},
+                 os.path.join(self.keys, "assay"))
+        r = self.verify()
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("1 BAD", r.stdout)  # a retired name is BAD, not junk, in later eras
+
+    def test_a_reader_who_pinned_only_the_first_charter_is_told_to_pin_again(self):
+        c = self.recharter()
+        self.run_b("pin", "--forget", c["hash"])  # another reader: only era 1 pinned
+        r = self.verify()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("NOT PINNED", r.stdout)
+        self.assertIn(c["hash"], r.stdout)
+        out = self.run_b("pin", c["hash"]).stdout
+        self.assertIn("era 2", out)
+        self.assertEqual(self.verify().returncode, 0)
+
+    def test_an_unpinned_charter_after_a_dissolve_changes_nothing(self):
+        self.dissolve()
+        forge = os.path.join(self.keys, "forge")
+        key = " ".join(open(forge + ".pub").read().split()[:2])
+        self.raw({"from": "forge", "act": "ADMIT", "owner": "forge",
+                  "members": [{"name": "forge", "ns": "baton", "key": key}]}, forge)
+        r = self.verify()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("NOT PINNED", r.stdout)
+        self.assertIn("dissolved", self.run_b("members").stdout)
+
+    def test_three_eras(self):
+        self.recharter()
+        c3 = self.recharter()
+        self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "era 3")
+        r = self.verify()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn(f"#{c3['seq']}", self.run_b("members").stdout)
+        self.assertEqual(len(self.charters()), 3)
+
+    def test_a_wrong_pin_still_fails_and_can_be_forgotten(self):
+        self.recharter()
+        out = self.run_b("pin", "b" * 64).stdout
+        self.assertIn("WARNING", out)
+        self.assertIn("--forget", out)
+        self.assertNotEqual(self.verify().returncode, 0)
+        self.run_b("pin", "--forget", "b" * 64)
+        self.assertEqual(self.verify().returncode, 0)
+        r = self.run_b("pin", "--forget", "b" * 64, ok=False)
+        self.assertIn("not pinned", r.stderr)
 
 
 class Escalate(BatonCase):
