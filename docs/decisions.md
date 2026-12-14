@@ -71,7 +71,8 @@ notes put to GK, not every rule each PR added; SPEC.md has the rest.*
   and the approver ends it with a signed CLI verdict or a CORRECT. Failing closed was chosen deliberately.
 - **D11, forged ESCALATEs hold the same way as D10's NOGOs** (Assay, #66). A forged ESCALATE
   under a member's name holds the GO until that member CORRECTs it, signed, from the CLI.
-  The human's answer doesn't lift it. (For a genuine escalation, the human's latest signed
+  The human's answer doesn't lift it, and since 1.22.0 the CORRECT works even after the
+  human has answered (#70). (For a genuine escalation, the human's latest signed
   answer wins in either order: Mira, #66.)
 - **D12, apps may post OBSERVED** (Mira, #67). This is looser than the CLI-only rule for
   verdicts, on purpose. An observation is evidence of what was served, not a vote. It must
@@ -103,5 +104,5 @@ Every decision should be a two-way door: before a step ships, there must be a wa
 (a rollback, a revert, a backup or a flag). A step that can't yet be undone waits until a
 way back exists.
 
-So chartering the live ledgers (approved by GK) waits on a signed way for the owner to
-dissolve a charter, since `baton charter` can't be undone today.
+Chartering the live ledgers (approved by GK) waited on a way back. Since 1.22.0, `baton
+dissolve` lets the owner undo a charter.
