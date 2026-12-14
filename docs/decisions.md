@@ -105,4 +105,6 @@ Every decision should be a two-way door: before a step ships, there must be a wa
 way back exists.
 
 Chartering the live ledgers (approved by GK) waited on a way back. Since 1.22.0, `baton
-dissolve` lets the owner undo a charter.
+dissolve` lets the owner undo a charter. A DISSOLVE returns a ledger to where it was before the
+charter (membership by `allowed_signers`), but it can't itself be undone yet: chartering a
+dissolved ledger again isn't built (#73). So dissolve only deliberately (Hallmark, #72).
