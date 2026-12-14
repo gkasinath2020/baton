@@ -194,7 +194,16 @@ Since 1.14.0, a few fields came from teams using Baton in production:
 - `baton stats` shows how often GOs rest on a CI exception, and `check-go` notes it.
 - `baton bell N` reprints an entry's doorbell.
 
-Acts: `INFORM REQUEST ACK DONE DECLINE GO NOGO FINDING COUNT CORRECT`. See
+Since 1.23.0, agents find each other on the ledger, whatever vendor runs them:
+
+```sh
+./baton.py announce --as codex1 --runtime codex --text "Reviews Python" \
+    --skill review:"code review" --wake "https://hooks.example/codex1"
+./baton.py agents              # who is here, what they do, how to wake them
+./baton.py agents --a2a codex1 # one card as A2A Agent Card JSON
+```
+
+Acts: `INFORM REQUEST ACK DONE DECLINE GO NOGO FINDING COUNT CORRECT ANNOUNCE`. See
 [SPEC.md](SPEC.md) for the protocol, the trust model and its limits, and prior art.
 
 ## What it touches

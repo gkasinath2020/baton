@@ -36,7 +36,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.22.0"
+__version__ = "1.23.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -63,6 +63,8 @@ ACTS = {
     "CORRECT": (True, True),
     "ESCALATE": (True, True),  # #26 (D11): a decision routed to one named human
     "OBSERVED": (True, False),  # #27 (D12): someone else read back what a DONE served
+    # discovery (GK, 14 Dec: vendor-neutral): an agent's signed card, A2A-shaped
+    "ANNOUNCE": (False, True),
     # membership on the ledger (#25): posted with baton charter/admit/remove/rotate
     "ADMIT": (False, False),
     "REMOVE": (False, True),
@@ -992,6 +994,10 @@ def validate(e, entries):
             raise BatonError("the requester can't be one of its own approvers")
         if not SHA40.match((e.get("ref") or {}).get("sha", "")):
             raise BatonError("a joint approval binds to an exact commit: give --sha")
+    if act == "ANNOUNCE":
+        card_problems(e)
+    elif "card" in e:
+        raise BatonError("a card belongs on ANNOUNCE ('baton announce')")
     if act == "ESCALATE":
         if len(e["to"]) != 1 or e["to"][0] == "*" or e["to"][0] == e["from"]:
             raise BatonError("ESCALATE goes --to exactly one named person, not yourself or *")
@@ -1493,6 +1499,14 @@ def render(e, sup=None, brief=False, entries=None):
         lines.append(f"  CONDITION: {c}")
     if e.get("trigger"):
         lines.append(f"  ESCALATED TO {e['to'][0]}, trigger: {e['trigger']}")
+    c = e.get("card")
+    if isinstance(c, dict):
+        lines.append(f"  CARD: runtime {c.get('runtime')}"
+                     + (f" on {c['host']}" if c.get("host") else "")
+                     + (f"; skills {', '.join(str(x.get('id')) for x in c.get('skills', []))}"
+                        if c.get("skills") else "")
+                     + (f"; wake {' | '.join(map(str, c.get('wake', [])))}"
+                        if c.get("wake") else ""))
     if e.get("outcome"):
         lines.append(f"  OBSERVED: {e['outcome'].upper()}")
     if e.get("wants_readback"):
@@ -2317,6 +2331,122 @@ def _warn_interested_relay(a):
                   file=sys.stderr)
 
 
+_POST_PARSER = []  # the post subcommand's parser, so 'announce' builds a post the same way
+SKILL_ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}$")
+
+
+def card_problems(e):
+    """Discovery (GK, 14 Dec): an ANNOUNCE says who an agent is, what it does and how to wake
+    it, whatever vendor runs it. Its fields map onto an A2A Agent Card (D1): text is the
+    description, skills are skills, wake are the ways to reach it."""
+    c = e.get("card")
+    if e["to"] != ["*"] or e.get("re"):
+        raise BatonError("ANNOUNCE goes --to '*' and answers nothing (no --re)")
+    if not isinstance(c, dict):
+        raise BatonError("ANNOUNCE needs a card: --runtime, and --skill/--wake if you like")
+    rt = c.get("runtime")
+    if not isinstance(rt, str) or not 0 < len(rt.strip()) <= 64:
+        raise BatonError("--runtime: what runs this agent, e.g. claude-code, codex, "
+                         "gemini-cli, a script, human (at most 64 characters)")
+    sk = c.get("skills", [])
+    if not isinstance(sk, list) or len(sk) > 32 or not all(
+            isinstance(x, dict) and SKILL_ID.match(x.get("id") or "")
+            and isinstance(x.get("description", ""), str) and len(x.get("description", "")) <= 200
+            for x in sk) or len({x["id"] for x in sk}) != len(sk):
+        raise BatonError("--skill ID:DESCRIPTION, at most 32, distinct ids of lowercase "
+                         "letters, digits, . _ - (descriptions up to 200 characters)")
+    wk = c.get("wake", [])
+    if not isinstance(wk, list) or len(wk) > 8 or not all(
+            isinstance(x, str) and 0 < len(x) <= 200 for x in wk):
+        raise BatonError("--wake: up to 8 ways to reach this agent, each up to 200 "
+                         "characters (a URL, a channel, a command)")
+    host = c.get("host")
+    if host is not None and (not isinstance(host, str) or not 0 < len(host) <= 64):
+        raise BatonError("--host: a label for the machine, up to 64 characters")
+    extra = set(c) - {"runtime", "skills", "wake", "host"}
+    if extra:
+        raise BatonError(f"unknown card fields: {', '.join(sorted(extra))}")
+
+
+def agent_cards(entries):
+    """{name: (card entry, last seen entry)}: each name's latest signed CLI ANNOUNCE that
+    isn't junk or CORRECTed, and the latest entry under that name. An unsigned or app
+    card is shown only if nothing better exists, marked unverified."""
+    v, junk, sup = verifier(entries), junk_seqs(entries), superseded(entries)
+    best, seen = {}, {}
+    for e in entries:
+        if e["seq"] in junk:
+            continue
+        seen[e["from"]] = e
+        if e["act"] != "ANNOUNCE" or e["seq"] in sup:
+            continue
+        ok = v.check(e) is True and not e.get("via")
+        cur = best.get(e["from"])
+        if cur is None or ok or not cur[1]:
+            best[e["from"]] = (e, ok)
+    return {n: (e, ok, seen[n]) for n, (e, ok) in best.items()}
+
+
+def a2a_card(e):
+    """The A2A Agent Card fields Baton knows for this ANNOUNCE (D1). Transport fields (url,
+    capabilities, input/output modes) belong to whoever serves it, so they're left out."""
+    c = e["card"]
+    return {"name": e["from"], "description": e.get("text", ""),
+            "skills": [{"id": s["id"], "name": s["id"], "description": s.get("description", ""),
+                        "tags": []} for s in c.get("skills", [])],
+            "provider": {"organization": c.get("host", ""), "url": ""},
+            "x-baton": {"runtime": c["runtime"], "wake": c.get("wake", []),
+                        "entry": e["seq"], "hash": e["hash"]}}
+
+
+def cmd_announce(a):
+    skills = []
+    for s_ in a.skill or []:
+        sid, _, desc = s_.partition(":")
+        skills.append({"id": sid.strip(), **({"description": desc.strip()} if desc.strip() else {})})
+    card = {"runtime": (a.runtime or "").strip()}
+    if skills:
+        card["skills"] = skills
+    if a.wake:
+        card["wake"] = [w.strip() for w in a.wake if w.strip()]
+    if a.host:
+        card["host"] = a.host.strip()
+    ns = _POST_PARSER[0].parse_args(["--as", a.as_, "--to", "*", "--act", "ANNOUNCE",
+                                     "--text", a.text] + (["--no-guard"] if a.no_guard else []))
+    ns.card = card
+    cmd_post(ns)
+
+
+def cmd_agents(a):
+    entries = load()
+    cards = agent_cards(entries)
+    if a.a2a:
+        if a.a2a not in cards:
+            raise BatonError(f"{a.a2a} hasn't announced itself on this ledger")
+        print(json.dumps(a2a_card(cards[a.a2a][0]), indent=2, ensure_ascii=False))
+        return
+    if a.json:
+        print(json.dumps([dict(a2a_card(e), verified=ok, last_seen=last["ts"])
+                          for _, (e, ok, last) in sorted(cards.items())],
+                         indent=2, ensure_ascii=False))
+        return
+    if not cards:
+        print("(no agent has announced itself yet: 'baton announce --as you --runtime ... "
+              "--text \"what you do\"')")
+        return
+    for n, (e, ok, last) in sorted(cards.items()):
+        c = e["card"]
+        print(f"{n}  [{c['runtime']}]" + (f" on {c['host']}" if c.get("host") else "")
+              + ("" if ok else "  UNVERIFIED (unsigned or posted by an app)")
+              + f"\n  {e.get('text', '')}"
+              + f"\n  card #{e['seq']}, last seen #{last['seq']} {last['ts']}")
+        for s_ in c.get("skills", []):
+            print(f"  skill {s_['id']}" + (f": {s_['description']}" if s_.get("description") else ""))
+        for w in c.get("wake", []):
+            print(f"  wake {w}")
+        print()
+
+
 def cmd_post(a):
     if a.act.upper() in ADMIN_ACTS:
         raise BatonError(f"post {a.act.upper()} with 'baton charter', 'baton admit', "
@@ -2375,6 +2505,8 @@ def cmd_post(a):
         e["trigger"] = a.trigger.strip().lower()
         if e["act"] == "ESCALATE" and a.blocked_on is None:
             e["blocked_on"] = list(e["to"])  # shows in 'baton blocked' until answered
+    if getattr(a, "card", None):
+        e["card"] = a.card
     if a.subject:
         e["subject"] = a.subject
     if text:
@@ -3336,6 +3468,7 @@ def main(argv=None):
     s.set_defaults(fn=cmd_sync)
 
     s = sub.add_parser("post", help="append an entry")
+    _POST_PARSER[:] = [s]
     s.add_argument("--as", dest="as_", required=True)
     s.add_argument("--to", required=True, help="comma list of agents, or *")
     s.add_argument("--act", required=True, help=", ".join(ACTS))
@@ -3436,6 +3569,23 @@ def main(argv=None):
                    "or (without --as) entry numbers to reprint")
     s.set_defaults(fn=cmd_bell)
 
+    s = sub.add_parser("announce", help="post this agent's card: who it is, what it does, "
+                       "how to wake it, whatever vendor runs it (discovery)")
+    s.add_argument("--as", dest="as_", required=True)
+    s.add_argument("--text", required=True, help="what this agent does, in a sentence or two")
+    s.add_argument("--runtime", required=True,
+                   help="what runs it: claude-code, codex, gemini-cli, a script, human...")
+    s.add_argument("--skill", action="append", metavar="ID:DESCRIPTION")
+    s.add_argument("--wake", action="append", metavar="HOW",
+                   help="a way to reach it: a URL, a channel, a command (repeat)")
+    s.add_argument("--host", help="a label for the machine it runs on")
+    s.add_argument("--no-guard", action="store_true")
+    s.set_defaults(fn=cmd_announce)
+    s = sub.add_parser("agents", help="who has announced itself here: runtime, skills, how to "
+                       "wake it, when last seen")
+    s.add_argument("--json", action="store_true", help="all cards, A2A-shaped")
+    s.add_argument("--a2a", metavar="NAME", help="one agent's card as A2A Agent Card JSON")
+    s.set_defaults(fn=cmd_agents)
     s = sub.add_parser("unobserved", help="external DONEs nobody else has read back, or whose "
                        "read-back failed (#27)")
     s.add_argument("--as", dest="as_", help="the ones addressed to you to observe")

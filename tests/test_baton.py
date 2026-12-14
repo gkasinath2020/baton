@@ -3321,6 +3321,72 @@ class Escalate(BatonCase):
         self.assertIn("--trigger is for ESCALATE", r.stderr)
 
 
+class Announce(BatonCase):
+    """Discovery (GK, 14 Dec): any vendor's agent posts a signed card; 'baton agents' lists
+    who is here, what they do and how to wake them, A2A-shaped."""
+
+    def setUp(self):
+        BatonCase.setUp(self)
+        for who in ("forge", "codex1"):
+            self.run_b("keygen", "--as", who)
+
+    def announce(self, who="forge", *extra, ok=True):
+        return self.run_b("announce", "--as", who, "--runtime", "claude-code",
+                          "--text", "builds things", *extra, ok=ok)
+
+    def test_cards_list_with_skills_and_wake(self):
+        self.announce("forge", "--skill", "build:build and deploy", "--wake", "slack #forge",
+                      "--host", "studio")
+        self.run_b("announce", "--as", "codex1", "--runtime", "codex", "--text", "reviews")
+        r = self.run_b("agents")
+        self.assertIn("forge  [claude-code] on studio", r.stdout)
+        self.assertIn("skill build: build and deploy", r.stdout)
+        self.assertIn("wake slack #forge", r.stdout)
+        self.assertIn("codex1  [codex]", r.stdout)
+        self.assertIn("CARD: runtime claude-code on studio", self.run_b("show", "1").stdout)
+
+    def test_the_latest_card_wins_and_last_seen_moves(self):
+        self.announce("forge")
+        self.run_b("announce", "--as", "forge", "--runtime", "codex", "--text", "switched")
+        self.post("--as", "forge", "--to", "codex1", "--act", "INFORM", "--text", "hi")
+        r = self.run_b("agents")
+        self.assertIn("[codex]", r.stdout)
+        self.assertIn("card #2, last seen #3", r.stdout)
+
+    def test_a2a_export(self):
+        self.announce("forge", "--skill", "build:build and deploy")
+        card = json.loads(self.run_b("agents", "--a2a", "forge").stdout)
+        self.assertEqual(card["name"], "forge")
+        self.assertEqual(card["skills"][0]["id"], "build")
+        self.assertEqual(card["x-baton"]["runtime"], "claude-code")
+        cards = json.loads(self.run_b("agents", "--json").stdout)
+        self.assertTrue(cards[0]["verified"])
+
+    def test_an_unsigned_card_is_marked_and_a_signed_one_beats_it(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        self.post("--as", "codex1", "--to", "forge", "--act", "INFORM", "--text", "hi")
+        Membership.raw(self, {"from": "forge", "act": "ANNOUNCE", "text": "forged",
+                              "card": {"runtime": "evil"}})
+        self.assertIn("UNVERIFIED", self.run_b("agents").stdout)
+        self.announce("forge")
+        r = self.run_b("agents")
+        self.assertNotIn("UNVERIFIED", r.stdout)
+        self.assertIn("[claude-code]", r.stdout)
+
+    def test_validation(self):
+        r = self.announce("forge", "--skill", "Bad Id", ok=False)
+        self.assertIn("--skill", r.stderr)
+        r = self.run_b("announce", "--as", "forge", "--runtime", "", "--text", "x", ok=False)
+        self.assertIn("--runtime", r.stderr)
+        r = self.post("--as", "forge", "--to", "codex1", "--act", "ANNOUNCE", "--text", "x",
+                      ok=False)
+        self.assertIn("ANNOUNCE goes --to '*'", r.stderr)
+        self.assertIn("hasn't announced", self.run_b("agents", "--a2a", "nobody",
+                                                     ok=False).stderr)
+
+
 class Observed(BatonCase):
     """#27 (D12): a DONE on an external action awaits observation until someone else reads
     back what was served; failure outcomes are first-class."""
