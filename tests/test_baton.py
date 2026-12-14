@@ -3147,9 +3147,47 @@ class Recharter(BatonCase):
     def recharter(self, who="gk"):
         self.dissolve()
         self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "between")
-        r = self.run_b("charter", "--as", who)
+        r = self.run_b("charter", "--as", who, "--all-readers-upgraded")
         self.assertIn("new era", r.stderr)
         return self.charters()[-1]
+
+    def test_charter_again_needs_every_reader_upgraded(self):
+        self.dissolve()
+        r = self.run_b("charter", "--as", "gk", ok=False)
+        self.assertIn("--all-readers-upgraded", r.stderr)
+        self.assertIn("1.24.0", r.stderr)
+        self.assertEqual(len(self.charters()), 1)
+
+    def test_a_joiner_who_pinned_only_the_current_charter_is_told_what_to_pin(self):
+        # Hallmark, #79
+        self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "era 1")
+        self.run_b("remove", "--as", "gk", "--name", "assay", "--text", "left")
+        first = self.charters()[0]
+        c = self.recharter()
+        self.assertIn(first["hash"], self.run_b("members").stdout)  # hand over every hash
+        self.run_b("pin", "--forget", first["hash"])  # a joiner: only the current pin
+        r = self.verify()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("earlier-era charter", r.stdout)
+        self.assertIn(f"baton pin {first['hash']}", r.stdout)
+        self.assertNotIn("is not one this reader pinned", r.stdout)
+        self.run_b("pin", first["hash"])
+        r = self.verify()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("0 BAD", r.stdout)
+        self.assertIn(c["hash"][:16], r.stdout)
+
+    def test_an_unpinned_charter_its_owner_never_dissolved_is_not_an_earlier_era(self):
+        # a member's self-made charter before the real one: not offered as "pin this"
+        home = self.env["BATON_HOME"]
+        forge = os.path.join(self.keys, "forge")
+        key = " ".join(open(forge + ".pub").read().split()[:2])
+        fake = self.raw({"from": "forge", "act": "ADMIT", "owner": "forge",
+                         "members": [{"name": "forge", "ns": "baton", "key": key}]}, forge)
+        r = self.verify()
+        self.assertNotIn("earlier-era", r.stdout)
+        self.assertIn(f"#{fake['seq']}", r.stdout)
+        del home
 
     def test_charter_again_after_a_dissolve(self):
         self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "era 1")
@@ -3159,8 +3197,8 @@ class Recharter(BatonCase):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("0 BAD", r.stdout)
         m = self.run_b("members").stdout
-        self.assertNotIn("dissolved", m)
-        self.assertIn(f"#{c['seq']}", m)
+        self.assertNotIn("members are whoever is in", m)  # not the dissolved state
+        self.assertIn(f"charter #{c['seq']}", m)
         # membership entries work again
         self.run_b("admit", "--as", "gk", "--name", "mira", "--key",
                    os.path.join(self.keys, "forge.pub"))

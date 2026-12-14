@@ -110,8 +110,9 @@ charter (membership by `allowed_signers`). Since 1.24.0 a DISSOLVE can be undone
 `baton charter` again starts a new era (#73), and every reader pins its hash.
 
 GK decided (14 Dec, relayed by Hallmark) that re-chartering ships before anyone dissolves a
-live ledger (dney-bus, lifemappa). With 1.24.0 on every reader, that condition is met; a
-dissolve is still the owner's deliberate call.
+live ledger (dney-bus, lifemappa). That condition is met once every reader of a ledger runs
+1.24.0 or later: check before dissolving (Hallmark, #79). A dissolve is still the owner's
+deliberate call.
 
 Chartering itself is unblocked technically. When to charter a live ledger is GK's call (Mira,
 #72).

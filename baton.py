@@ -425,6 +425,8 @@ class Verifier:
         self.ignored = {}  # seq -> why an admin entry was ignored
         self._tmp = None
         self._good = {}
+        self._unpinned = []
+        self.unpinned_earlier = []  # Hallmark, #79: earlier eras a joiner hasn't pinned
         for e in entries:
             if e["act"] not in ADMIN_ACTS:
                 continue
@@ -465,6 +467,7 @@ class Verifier:
             cur["versions"].append((e["seq"], new))
             if e["act"] == "DISSOLVE":
                 cur["dissolved"] = e
+        self._find_unpinned_earlier()
         last = self.eras[-1] if self.eras else None
         self.dissolved = last["dissolved"] if last else None
         self.charter = last["charter"] if last and not self.dissolved else None
@@ -472,6 +475,32 @@ class Verifier:
         self.owner = last["owner"] if last else None
         self.state = last["versions"][-1][1] if last else None
         self._versions = last["versions"] if last else []
+
+    def _find_unpinned_earlier(self):
+        """Hallmark, #79: a reader who joins after a re-charter and pins only the current
+        charter sees earlier eras' history checked against the wrong membership. Name each
+        earlier charter it hasn't pinned, so verify says what to pin instead of reporting a
+        mismatch. Only a charter its own owner later DISSOLVEd (signed by the key the charter
+        admitted) counts as an earlier era; anything else stays a plain unpinned charter."""
+        if not self.eras:
+            return
+        first = self.eras[0]["charter"]["seq"]
+        for c in self._unpinned:
+            if c["seq"] >= first or charter_problems(c):
+                continue
+            st, why = apply_admin({}, c, c["owner"])
+            sub = None if why else signers_for(st, c["owner"], NAMESPACE)
+            if not sub:
+                continue
+            path = self._file(sub)
+            if any(d["act"] == "DISSOLVE" and d.get("from") == c["owner"] and not d.get("via")
+                   and c["seq"] < d["seq"] < first and check_sig(d, path) is True
+                   for d in self.entries):
+                self.unpinned_earlier.append(c)
+                self.ignored[c["seq"]] = (
+                    "earlier-era charter NOT PINNED here, so history before the charter you "
+                    "pinned is checked against the wrong membership. If it is genuine, confirm "
+                    f"its hash with the owner, then: baton pin {c['hash']}")
 
     def _anchor_problem(self, e):
         """Assay, #61: a charter vouches for itself, and a charter signed by a key already in
@@ -486,9 +515,10 @@ class Verifier:
             self.rejected.append(e)
             return "rejected by this reader ('baton pin --reject')"
         self.unconfirmed = e
-        if pins and not self.eras:
-            return (f"charter {e['hash'][:16]} is not the one this reader pinned "
-                    f"({get_pin()[:16]})")
+        self._unpinned.append(e)
+        if pins and not self.eras:  # Assay, #79: name every pin, not just the last
+            return (f"charter {e['hash'][:16]} is not one this reader pinned "
+                    f"({', '.join(sorted(x[:16] for x in pins))})")
         return (f"charter by {e['owner']} is not pinned here: if it is genuine, confirm its "
                 f"hash with the owner and run 'baton pin {e['hash']}'")
 
@@ -788,11 +818,18 @@ def pin_error(v):
     # #73: pins accumulate, one per era. Every pin must be a charter in force here, so a
     # wrong or stale pin (another ledger, a rewrite) still fails verify, as it did before.
     valid = {era["charter"]["hash"] for era in v.eras}
+    here = {e["hash"]: e for e in v.entries}
     for h in pins:
-        if h not in valid:
-            return (f"this reader pinned charter {h[:16]}, but no charter in force on this "
-                    "ledger has that hash: a different membership root (wrong ledger, or "
-                    f"rewritten). If the pin was a mistake: baton pin --forget {h}")
+        if h in valid:
+            continue
+        if h in here:  # Mira, #79: this ledger has it, but it isn't a charter in force
+            why = v.ignored.get(here[h]["seq"], "it isn't a valid charter")
+            return (f"this reader pinned #{here[h]['seq']} ({h[:16]}), which is on this ledger "
+                    f"but isn't a charter in force here: {why}. If the pin was a mistake: "
+                    f"baton pin --forget {h}")
+        return (f"this reader pinned charter {h[:16]}, but this ledger has no entry with that "
+                "hash: a different membership root (wrong ledger, or rewritten). If the pin "
+                f"was a mistake: baton pin --forget {h}")
     return None
 
 
@@ -2813,6 +2850,13 @@ def cmd_charter(a):
     v0 = verifier(entries)
     if v0.charter is not None:
         raise BatonError("this ledger already has a charter; see 'baton members'")
+    if v0.dissolved is not None and not a.all_readers_upgraded:
+        raise BatonError(
+            f"charter #{v0.past_charter['seq']} was dissolved at #{v0.dissolved['seq']}; "
+            "chartering again starts a new era that only 1.24.0+ readers honour. A 1.22 or "
+            "1.23 reader ignores it: its verify still passes, but REMOVEs in the new era "
+            "aren't enforced there. Check every reader runs 1.24.0 or later, then re-run "
+            "with --all-readers-upgraded")
     if v0.dissolved is not None:
         print(f"note: charter #{v0.past_charter['seq']} was dissolved at "
               f"#{v0.dissolved['seq']}; this starts a new era (#73). History up to here keeps "
@@ -2965,6 +3009,11 @@ def cmd_members(a):
                 since[k] = (vseq, r["key"])
     print(f"owner {v.owner}; charter #{v.charter['seq']} {v.charter['hash']}"
           + (f"; as of #{a.at}" if a.at else ""))
+    if len(v.eras) > 1:  # Hallmark, #79: a joiner pins every era's charter
+        print("earlier eras (a new reader pins each one too):")
+        for era in v.eras[:-1]:
+            print(f"  charter #{era['charter']['seq']} {era['charter']['hash']} "
+                  f"(owner {era['owner']}, dissolved at #{era['dissolved']['seq']})")
     for (n, ns), r in sorted(st.items()):
         if not r["key"]:
             continue
@@ -3254,6 +3303,10 @@ def cmd_verify(a):
               f"enforced and signatures are checked against {signers_path()}. If it is "
               f"genuine, confirm its hash with the owner, then: baton pin "
               f"{v.unconfirmed['hash']}")
+    for c in v.unpinned_earlier:
+        print(f"membership: earlier-era charter #{c['seq']} (owner {c['owner']}) NOT PINNED "
+              f"here; history before your pinned charter needs it. If it is genuine, confirm "
+              f"its hash with the owner, then: baton pin {c['hash']}")
     if v.junk:
         print(f"entries from non-members after the charter (junk anyone with write access "
               f"could add; listed, not failures; --strict fails): {v.junk}")
@@ -3610,6 +3663,8 @@ def main(argv=None):
                        "owner, admitting every key in allowed_signers (#25)")
     s.add_argument("--as", dest="as_", required=True, help="the owner")
     s.add_argument("--text")
+    s.add_argument("--all-readers-upgraded", action="store_true",
+                   help="after a DISSOLVE: confirm every reader runs 1.24.0+ (#73, Hallmark)")
     s.set_defaults(fn=cmd_charter)
     s = sub.add_parser("admit", help="owner: admit a member key, or an org CA (#25)")
     s.add_argument("--as", dest="as_", required=True)
