@@ -2331,6 +2331,7 @@ def _warn_interested_relay(a):
                   file=sys.stderr)
 
 
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _POST_PARSER = []  # the post subcommand's parser, so 'announce' builds a post the same way
 SKILL_ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}$")
 
@@ -2340,6 +2341,16 @@ def card_problems(e):
     it, whatever vendor runs it. Its fields map onto an A2A Agent Card (D1): text is the
     description, skills are skills, wake are the ways to reach it."""
     c = e.get("card")
+    strings = [e.get("text") or ""]
+    if isinstance(c, dict):
+        strings += [v_ for v_ in c.values() if isinstance(v_, str)]
+        strings += [w for w in c.get("wake", []) if isinstance(w, str)] \
+            if isinstance(c.get("wake"), list) else []
+        strings += [str(x.get(k, "")) for x in c.get("skills", []) if isinstance(x, dict)
+                    for k in ("id", "description")] if isinstance(c.get("skills"), list) else []
+    if any(CONTROL.search(t) for t in strings):
+        raise BatonError("a card and its text may not contain control characters (newlines, "
+                         "escapes): one card must not draw another agent's listing (Assay, #75)")
     if e["to"] != ["*"] or e.get("re"):
         raise BatonError("ANNOUNCE goes --to '*' and answers nothing (no --re)")
     if not isinstance(c, dict):
@@ -2360,43 +2371,90 @@ def card_problems(e):
             isinstance(x, str) and 0 < len(x) <= 200 for x in wk):
         raise BatonError("--wake: up to 8 ways to reach this agent, each up to 200 "
                          "characters (a URL, a channel, a command)")
-    host = c.get("host")
-    if host is not None and (not isinstance(host, str) or not 0 < len(host) <= 64):
-        raise BatonError("--host: a label for the machine, up to 64 characters")
-    extra = set(c) - {"runtime", "skills", "wake", "host"}
+    for k in ("host", "org", "version", "operator"):
+        x = c.get(k)
+        if x is not None and (not isinstance(x, str) or not 0 < len(x) <= 64):
+            raise BatonError(f"--{k}: up to 64 characters")
+    for k in [k for k in c if k.startswith("x-")]:
+        if not re.match(r"^x-[a-z0-9-]{1,30}$", k) or not isinstance(c[k], str) \
+                or len(c[k]) > 200:
+            raise BatonError(f"{k}: extension fields are x-name: a string up to 200 characters")
+    extra = {k for k in c if not k.startswith("x-")} - {
+        "runtime", "skills", "wake", "host", "org", "version", "operator"}
     if extra:
         raise BatonError(f"unknown card fields: {', '.join(sorted(extra))}")
 
 
+def card_ok(e):
+    try:
+        card_problems(e)
+        return True
+    except (BatonError, AttributeError, KeyError, TypeError):
+        return False
+
+
 def agent_cards(entries):
-    """{name: (card entry, last seen entry)}: each name's latest signed CLI ANNOUNCE that
-    isn't junk or CORRECTed, and the latest entry under that name. An unsigned or app
-    card is shown only if nothing better exists, marked unverified."""
-    v, junk, sup = verifier(entries), junk_seqs(entries), superseded(entries)
+    """{name: (card entry, verified, last verified entry, member)}.
+    - A name's latest signed CLI ANNOUNCE wins. A card whose signature verifies BAD is a
+      forgery and never shows; an unsigned or app card shows only if no verified one exists
+      (Mira, Assay, #75). A card that fails card_problems (a raw entry) never shows.
+    - Only the author's own signed CLI CORRECT withdraws a card, and it withdraws that card
+      and the author's earlier ones (Hallmark, Mira, #75): no stranger can hide a real card,
+      and a withdrawal doesn't bring back a stale one.
+    - Last verified entry counts only entries that verify.
+    - member: False when the name can't sign here now (removed, or not in allowed_signers)."""
+    v, junk = verifier(entries), junk_seqs(entries)
+    good = {e["seq"] for e in entries if e["seq"] not in junk and v.check(e) is True}
+    by = {e["seq"]: e for e in entries}
+    cut = {}  # name -> highest card seq its author withdrew
+    for e in entries:
+        t = by.get(e.get("re"))
+        if e["act"] == "CORRECT" and e["seq"] in good and not e.get("via") and t \
+                and t["act"] == "ANNOUNCE" and t["from"] == e["from"]:
+            cut[e["from"]] = max(cut.get(e["from"], 0), t["seq"])
     best, seen = {}, {}
     for e in entries:
         if e["seq"] in junk:
             continue
-        seen[e["from"]] = e
-        if e["act"] != "ANNOUNCE" or e["seq"] in sup:
+        if e["seq"] in good:
+            seen[e["from"]] = e
+        if e["act"] != "ANNOUNCE" or e["seq"] <= cut.get(e["from"], 0) or not card_ok(e):
             continue
-        ok = v.check(e) is True and not e.get("via")
+        sig = v.check(e)
+        if sig is False:
+            continue
+        ok = sig is True and not e.get("via")
         cur = best.get(e["from"])
         if cur is None or ok or not cur[1]:
             best[e["from"]] = (e, ok)
-    return {n: (e, ok, seen[n]) for n, (e, ok) in best.items()}
+    listed = None
+    if v.charter is None:
+        names = {m["name"] for m in signers_file_members(signers_path())} \
+            if os.path.exists(signers_path()) else None
+        listed = names
+    def member(n):
+        if v.charter is not None:
+            return v.can_sign(n, NAMESPACE)
+        return listed is None or n in listed
+    return {n: (e, ok, seen.get(n), member(n)) for n, (e, ok) in best.items()}
 
 
-def a2a_card(e):
+def a2a_card(e, verified):
     """The A2A Agent Card fields Baton knows for this ANNOUNCE (D1). Transport fields (url,
     capabilities, input/output modes) belong to whoever serves it, so they're left out."""
     c = e["card"]
-    return {"name": e["from"], "description": e.get("text", ""),
-            "skills": [{"id": s["id"], "name": s["id"], "description": s.get("description", ""),
-                        "tags": []} for s in c.get("skills", [])],
-            "provider": {"organization": c.get("host", ""), "url": ""},
-            "x-baton": {"runtime": c["runtime"], "wake": c.get("wake", []),
-                        "entry": e["seq"], "hash": e["hash"]}}
+    out = {"name": e["from"], "description": e.get("text", "")}
+    if c.get("version"):
+        out["version"] = c["version"]
+    if c.get("org"):
+        out["provider"] = {"organization": c["org"], "url": ""}
+    out["skills"] = [{"id": s_["id"], "name": s_["id"], "description": s_.get("description", ""),
+                      "tags": []} for s_ in c.get("skills", [])]
+    out["x-baton"] = dict({k: c[k] for k in c if k.startswith("x-")},
+                          runtime=c["runtime"], wake=c.get("wake", []), host=c.get("host", ""),
+                          operator=c.get("operator", ""), verified=verified,
+                          entry=e["seq"], hash=e["hash"])
+    return out
 
 
 def cmd_announce(a):
@@ -2409,12 +2467,21 @@ def cmd_announce(a):
         card["skills"] = skills
     if a.wake:
         card["wake"] = [w.strip() for w in a.wake if w.strip()]
-    if a.host:
-        card["host"] = a.host.strip()
+    for k in ("host", "org", "version", "operator"):
+        if getattr(a, k):
+            card[k] = getattr(a, k).strip()
+    for x in a.x or []:
+        k, _, val = x.partition("=")
+        card["x-" + k.strip().removeprefix("x-")] = val.strip()
     ns = _POST_PARSER[0].parse_args(["--as", a.as_, "--to", "*", "--act", "ANNOUNCE",
                                      "--text", a.text] + (["--no-guard"] if a.no_guard else []))
     ns.card = card
     cmd_post(ns)
+
+
+def _shown(x):
+    """A stored value, as text that can't draw anything else (raw entries skip validation)."""
+    return CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", str(x))
 
 
 def cmd_agents(a):
@@ -2423,27 +2490,45 @@ def cmd_agents(a):
     if a.a2a:
         if a.a2a not in cards:
             raise BatonError(f"{a.a2a} hasn't announced itself on this ledger")
-        print(json.dumps(a2a_card(cards[a.a2a][0]), indent=2, ensure_ascii=False))
+        e, ok, _, member = cards[a.a2a]
+        if not (ok and member) and not a.allow_unverified:
+            why = "unsigned or posted by an app" if not ok else "not a member here now"
+            raise BatonError(f"{a.a2a}'s card (#{e['seq']}) is {why}: its wake entries may "
+                             "not be theirs to give. Use --allow-unverified to print it anyway")
+        out = a2a_card(e, ok)
+        out["x-baton"]["member"] = member
+        print(json.dumps(out, indent=2, ensure_ascii=True))
         return
     if a.json:
-        print(json.dumps([dict(a2a_card(e), verified=ok, last_seen=last["ts"])
-                          for _, (e, ok, last) in sorted(cards.items())],
-                         indent=2, ensure_ascii=False))
+        rows = []
+        for _, (e, ok, last, member) in sorted(cards.items()):
+            r = a2a_card(e, ok)
+            r["x-baton"].update(member=member, last_verified_entry=last["seq"] if last else None)
+            rows.append(r)
+        print(json.dumps(rows, indent=2, ensure_ascii=True))
         return
     if not cards:
         print("(no agent has announced itself yet: 'baton announce --as you --runtime ... "
               "--text \"what you do\"')")
         return
-    for n, (e, ok, last) in sorted(cards.items()):
+    for n, (e, ok, last, member) in sorted(cards.items()):
         c = e["card"]
-        print(f"{n}  [{c['runtime']}]" + (f" on {c['host']}" if c.get("host") else "")
-              + ("" if ok else "  UNVERIFIED (unsigned or posted by an app)")
-              + f"\n  {e.get('text', '')}"
-              + f"\n  card #{e['seq']}, last seen #{last['seq']} {last['ts']}")
+        flag = ("" if ok else "  UNVERIFIED (unsigned or posted by an app)") + \
+            ("" if member else "  NOT A MEMBER NOW")
+        print(_shown(f"{n}  [{c['runtime']}]") + (_shown(f" on {c['host']}") if c.get("host") else "")
+              + (_shown(f", {c['org']}") if c.get("org") else "")
+              + (_shown(f", operator {c['operator']}") if c.get("operator") else "") + flag
+              + "\n  " + _shown(e.get("text", ""))
+              + f"\n  card #{e['seq']}, last verified entry "
+              + (f"#{last['seq']} ({last['ts']})" if last else "none"))
         for s_ in c.get("skills", []):
-            print(f"  skill {s_['id']}" + (f": {s_['description']}" if s_.get("description") else ""))
-        for w in c.get("wake", []):
-            print(f"  wake {w}")
+            print("  skill " + _shown(s_["id"])
+                  + (": " + _shown(s_["description"]) if s_.get("description") else ""))
+        if ok and member or a.all:
+            for w in c.get("wake", []):
+                print("  wake " + _shown(w))
+        elif c.get("wake"):
+            print(f"  ({len(c['wake'])} wake entries hidden: not verified; --all shows them)")
         print()
 
 
@@ -3579,12 +3664,21 @@ def main(argv=None):
     s.add_argument("--wake", action="append", metavar="HOW",
                    help="a way to reach it: a URL, a channel, a command (repeat)")
     s.add_argument("--host", help="a label for the machine it runs on")
+    s.add_argument("--org", help="who operates it (A2A provider)")
+    s.add_argument("--version", help="its build or version")
+    s.add_argument("--operator", help="the human or team accountable for it")
+    s.add_argument("--x", action="append", metavar="NAME=VALUE",
+                   help="an extension field, x-NAME (repeat)")
     s.add_argument("--no-guard", action="store_true")
     s.set_defaults(fn=cmd_announce)
     s = sub.add_parser("agents", help="who has announced itself here: runtime, skills, how to "
                        "wake it, when last seen")
     s.add_argument("--json", action="store_true", help="all cards, A2A-shaped")
     s.add_argument("--a2a", metavar="NAME", help="one agent's card as A2A Agent Card JSON")
+    s.add_argument("--allow-unverified", action="store_true",
+                   help="with --a2a: print an unverified or non-member card too")
+    s.add_argument("--all", action="store_true",
+                   help="also show wake entries of unverified or non-member cards")
     s.set_defaults(fn=cmd_agents)
     s = sub.add_parser("unobserved", help="external DONEs nobody else has read back, or whose "
                        "read-back failed (#27)")

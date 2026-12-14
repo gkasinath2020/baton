@@ -198,7 +198,8 @@ Since 1.23.0, agents find each other on the ledger, whatever vendor runs them:
 
 ```sh
 ./baton.py announce --as codex1 --runtime codex --text "Reviews Python" \
-    --skill review:"code review" --wake "https://hooks.example/codex1"
+    --skill review:"code review" --wake "https://hooks.example/codex1" \
+    --wake "codex exec 'baton read --as codex1'" --operator gk
 ./baton.py agents              # who is here, what they do, how to wake them
 ./baton.py agents --a2a codex1 # one card as A2A Agent Card JSON
 ```
