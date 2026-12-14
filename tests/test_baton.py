@@ -3002,6 +3002,138 @@ class JointApprovalBypass(BatonCase):
                       "--text", "overruling mira")
             self.assertIn("vetoed", self.check().stdout, who)
 
+class Dissolve(BatonCase):
+    """GK, 14 Dec: every step a two-way door, so the owner can undo a charter. History up
+    to the DISSOLVE keeps the charter's rules; after it, allowed_signers is the root again."""
+
+    setUp, raw, verify = Membership.setUp, Membership.raw, Membership.verify
+
+    def dissolve(self, who="gk", ok=True):
+        return self.run_b("dissolve", "--as", who, "--text", "undo", "--yes", ok=ok)
+
+    def test_the_owner_dissolves_and_history_still_verifies(self):
+        self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "chartered")
+        self.dissolve()
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "after")
+        r = self.verify()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("0 BAD", r.stdout)
+        self.assertIn("dissolved at #4", r.stdout)
+        self.assertIn("dissolved at #4", self.run_b("members").stdout)
+
+    def test_it_needs_yes(self):
+        r = self.run_b("dissolve", "--as", "gk", "--text", "undo", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--yes", r.stderr)
+        self.assertNotIn("DISSOLVE", open(os.path.join(self.env["BATON_HOME"],
+                                                       "ledger.jsonl")).read())
+
+    def test_only_the_owner_may_dissolve(self):
+        r = self.dissolve("forge", ok=False)
+        self.assertIn("only the owner", r.stderr)
+        # a forged one on the ledger changes nothing
+        self.raw({"from": "forge", "act": "DISSOLVE", "text": "x"},
+                 os.path.join(self.keys, "forge"))
+        r = self.verify()
+        self.assertIn("IGNORED", r.stdout)
+        self.assertNotIn("dissolved at", r.stdout)
+
+    def test_after_it_the_file_is_the_trust_root_again(self):
+        self.dissolve()
+        self.run_b("keygen", "--as", "mira")  # registers in allowed_signers again
+        self.post("--as", "mira", "--to", "forge", "--act", "INFORM", "--text", "new here")
+        r = self.verify()
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_a_removed_member_stays_removed(self):
+        self.run_b("remove", "--as", "gk", "--name", "assay", "--text", "left")
+        self.dissolve()
+        signers = open(os.path.join(self.env["BATON_HOME"], "allowed_signers")).read()
+        self.assertNotIn("assay", signers)
+        self.assertIn("forge", signers)
+        e = self.raw({"from": "assay", "act": "INFORM", "text": "back?"},
+                     os.path.join(self.keys, "assay"))
+        self.assertIn(f"[{e['seq']}]", self.verify().stdout)
+
+    def test_a_stale_file_on_another_reader_cannot_bring_back_retired_keys(self):
+        # Hallmark, #71: another host's file was derived before the dissolve and lists
+        # every key ever admitted, including removed and rotated-away ones
+        old_forge = os.path.join(self.tmp, "old_forge")
+        shutil.copy(os.path.join(self.keys, "forge"), old_forge)
+        self.run_b("rotate", "--as", "forge")
+        self.run_b("remove", "--as", "gk", "--name", "assay", "--text", "left")
+        path = os.path.join(self.env["BATON_HOME"], "allowed_signers")
+        stale = open(path).read()
+        self.dissolve()
+        with open(path, "w") as f:
+            f.write(stale)
+        a = self.raw({"from": "assay", "act": "INFORM", "text": "back?"},
+                     os.path.join(self.keys, "assay"))
+        f_ = self.raw({"from": "forge", "act": "INFORM", "text": "leaked key"}, old_forge)
+        r = self.verify()
+        self.assertIn(f"2 BAD [{a['seq']}, {f_['seq']}]", r.stdout)
+        self.post("--as", "forge", "--to", "gk", "--act", "INFORM", "--text", "new key ok")
+        self.assertIn("2 BAD", self.verify().stdout)
+
+    def test_after_it_a_member_can_be_dropped_from_the_file(self):
+        self.dissolve()
+        path = os.path.join(self.env["BATON_HOME"], "allowed_signers")
+        kept = [l for l in open(path) if not l.startswith("assay ")]
+        with open(path, "w") as f:
+            f.writelines(kept)
+        e = self.raw({"from": "assay", "act": "INFORM", "text": "still?"},
+                     os.path.join(self.keys, "assay"))
+        self.assertIn(f"[{e['seq']}]", self.verify().stdout)
+
+    def test_an_empty_file_revokes_everyone(self):
+        # Hallmark, #71: a file that exists decides alone, even with no member lines
+        self.dissolve()
+        with open(os.path.join(self.env["BATON_HOME"], "allowed_signers"), "w") as f:
+            f.write("# owner revoked everyone\n")
+        e = self.raw({"from": "forge", "act": "INFORM", "text": "still?"},
+                     os.path.join(self.keys, "forge"))
+        self.assertIn(f"[{e['seq']}]", self.verify().stdout)
+
+    def test_line_options_in_the_file_are_honoured(self):
+        # Hallmark, #71: valid-before on a line still applies after a dissolve
+        self.dissolve()
+        path = os.path.join(self.env["BATON_HOME"], "allowed_signers")
+        lines = [l.replace('namespaces="baton"', 'namespaces="baton",valid-before="20200101"')
+                 if l.startswith("forge ") else l for l in open(path)]
+        with open(path, "w") as f:
+            f.writelines(lines)
+        self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "fine")
+        e = self.raw({"from": "forge", "act": "INFORM", "text": "expired line"},
+                     os.path.join(self.keys, "forge"))
+        r = self.verify()
+        self.assertIn(f"1 BAD [{e['seq']}]", r.stdout)
+
+    def test_a_malformed_line_in_the_file_breaks_nothing(self):
+        # Assay, #71: before the charter, ssh-keygen tolerated a bad line; so do we
+        self.dissolve()
+        with open(os.path.join(self.env["BATON_HOME"], "allowed_signers"), "a") as f:
+            f.write('oops namespaces="baton" ssh-ed25519 not-base64\n')
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "after")
+        r = self.verify()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_members_still_sign_without_a_local_allowed_signers(self):
+        # a reader on another host has no allowed_signers of its own
+        self.dissolve()
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "after")
+        os.remove(os.path.join(self.env["BATON_HOME"], "allowed_signers"))
+        r = self.verify()
+        self.assertIn("0 BAD", r.stdout)
+
+    def test_no_membership_entries_after_it(self):
+        self.dissolve()
+        r = self.run_b("charter", "--as", "gk", ok=False)
+        self.assertIn("dissolved", r.stderr)
+        r = self.run_b("admit", "--as", "gk", "--name", "mira", "--key",
+                       os.path.join(self.keys, "forge.pub"), ok=False)
+        self.assertIn("dissolved", r.stderr)
+
+
 class Escalate(BatonCase):
     """#26 (D11): ESCALATE routes a decision to one named human, with a trigger; it stays
     open until they answer, and a GO in that thread can't be acted on meanwhile."""
@@ -3144,6 +3276,32 @@ class Escalate(BatonCase):
         self.post("--as", "forge", "--to", "gk", "--act", "CORRECT", "--re", "3",
                   "--text", "not mine")
         self.assertEqual(self.go_ok().returncode, 0)
+
+    def test_a_forged_escalate_the_human_answered_can_still_be_cleared(self):
+        # #70: the human's answer used to hide the named member's CORRECT, so the
+        # thread stayed held for good
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        Membership.raw(self, {"from": "forge", "act": "ESCALATE", "to": ["gk"], "re": 2,
+                              "trigger": "risk", "text": "forged", "blocked_on": ["gk"]})
+        self.post("--as", "gk", "--to", "forge", "--act", "DONE", "--re", "3",
+                  "--text", "fine by me")
+        r = self.go_ok()
+        self.assertIn("unverified ESCALATE from forge", r.stdout)
+        self.post("--as", "forge", "--to", "gk", "--act", "CORRECT", "--re", "3",
+                  "--text", "not mine")
+        self.assertEqual(self.go_ok().returncode, 0)
+
+    def test_someone_elses_correct_does_not_clear_a_forged_escalate(self):
+        sys.path.insert(0, ROOT)
+        import baton
+        self.b = baton
+        Membership.raw(self, {"from": "forge", "act": "ESCALATE", "to": ["gk"], "re": 2,
+                              "trigger": "risk", "text": "forged", "blocked_on": ["gk"]})
+        self.post("--as", "assay", "--to", "gk", "--act", "CORRECT", "--re", "3",
+                  "--text", "that's not forge's")
+        self.assertIn("unverified ESCALATE from forge", self.go_ok().stdout)
 
     def test_the_escalating_agent_can_withdraw_it(self):
         self.escalate()

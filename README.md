@@ -174,6 +174,7 @@ owner's key can be rotated but not removed, and there is no succession yet.
 ./baton.py rotate --as forge               # new key, signed over by the old one
 ./baton.py remove --as gk --name assay --text "left the team"
 ./baton.py members
+./baton.py dissolve --as gk --text "undo" --yes  # 1.22: end the charter; allowed_signers again
 ```
 
 After the charter, a key added to `allowed_signers` by hand signs nothing, and a removed key

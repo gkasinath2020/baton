@@ -114,6 +114,39 @@ ledger: it posts an ADMIT that names the owner and admits the owner's key plus e
 - `keygen` on a chartered ledger makes the key and prints the `baton admit` line for the owner;
   it registers nothing.
 
+**Undoing a charter (since 1.22.0).** Every step should be a two-way door (GK, 14 Dec), so
+the owner can end a charter: `baton dissolve --as <owner> --text "why" --yes` posts a signed
+DISSOLVE.
+- Entries up to and including the DISSOLVE keep the charter's rules, so history still
+  verifies. The dissolved charter stays pinned, and readers keep checking history against it.
+- After it, membership is `allowed_signers` again, as before the charter. The owner's host
+  rewrites its file with the members at the dissolve. Other readers' files aren't changed,
+  so the owner tells them whose lines to remove.
+- **Each reader's file alone decides**, line for line with its OpenSSH options (such as
+  `valid-before`). An empty file means nobody signs. Only a reader with no file at all (a
+  joiner on another host) falls back to the members at the dissolve.
+- **Deleting a line revokes retroactively**, as before the charter: that member's earlier
+  entries turn BAD too (Mira, #71). To revoke from a point in time, keep the line and add
+  `valid-before="<time>"`.
+- A post under a name that isn't in the file isn't refused at post time; it verifies BAD,
+  as before the charter.
+- **A retired key stays retired on every reader** (Hallmark, #71). A key the charter REMOVEd or
+  ROTATEd away signs nothing after the dissolve, even if a reader's file still lists it
+  (files derived before the dissolve list every key ever admitted, for pre-1.15 tools).
+- **Org CA certificates after a dissolve** are checked as before the charter: against the
+  current time, with no backdating check (Assay, #71). An entry signed under a certificate
+  that has since expired turns BAD on a later verify.
+- After a dissolve, `post` no longer warns a name that isn't in the file, as before the
+  charter.
+- **Mixed versions fail safe.** A 1.15 to 1.21 reader doesn't know DISSOLVE and keeps the
+  charter in force, so a key added to `allowed_signers` after the dissolve shows BAD there.
+  Upgrade every reader before relying on a dissolve.
+- Only the owner's signed CLI DISSOLVE counts. Anything else is IGNORED, like any invalid
+  membership entry.
+- After a DISSOLVE, readers ignore membership entries, and `charter`, `admit`, `remove` and
+  `rotate` refuse. Chartering the same ledger again isn't built yet. Nothing on the ledger
+  rules it out, so a later release can add it.
+
 What this doesn't do: a ROTATE doesn't prove possession of the new key (a member that rotates
 to someone else's public key only locks itself out). Owner succession and k-of-n admission are
 not built. A charter adopted on an existing ledger can't vouch for entries written before it
@@ -361,8 +394,10 @@ named human.
   irreversible, get the human to confirm directly, in a signed entry of their own.
 - **One rule for forgeries** (here and in joint approval). A forged entry never grants
   anything. Where it claims to come from a party that decides (an approver's NOGO, or an
-  ESCALATE under a member's name), it holds the decision. The hold ends when that party
-  signs a verdict or CORRECTs the forgery. Junk from non-members holds nothing.
+  ESCALATE under a member's name), it holds the decision. A forged NOGO's hold ends when
+  that approver signs a verdict or CORRECTs it; a forged ESCALATE's hold ends only when that
+  member CORRECTs it, whether or not the human has answered (#70). Junk from non-members
+  holds nothing.
 - **An escalation doesn't override a veto.** In a joint approval, the human's answer
   decides the escalation, but it doesn't lift another approver's standing NOGO (D10). Only
   the NOGO's author can lift it.
