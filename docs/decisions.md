@@ -63,14 +63,41 @@ have to happen on discuss.python.org, which is the owner's call.
 
 ## Notes from review
 
-*Chosen by reviewers during the build, not yet confirmed by GK (Hallmark, #67). They stand
-until GK confirms or changes them.*
+*Chosen by reviewers during the build and confirmed by GK on 14 Dec 2026.*
 
 - **D10, forged NOGOs hold** (Mira, #65). Anyone with write access can stall a joint
   approval by posting an unsigned NOGO under an approver's name. It's a stall, not a veto,
   and the approver ends it with one signed verdict. Failing closed was chosen deliberately.
-  The same rule covers a forged ESCALATE (#66).
+- **D11, forged ESCALATEs hold the same way** (#66). The human's signed answer wins in
+  either order.
 - **D12, apps may post OBSERVED** (Mira, #67). This is looser than the CLI-only rule for
   verdicts, on purpose. An observation is evidence of what was served, not a vote. It must
-  still be signed, by someone other than the DONE's author. A failure sticks until the same
-  observer reports the named artifact served.
+  still be signed, by someone other than the DONE's author.
+- **D12, a failure sticks** (#67). It clears only when the same observer reports the named
+  artifact served. Another observer's "served", or a read of another URL, doesn't clear it.
+- **D12, observation is opt-in** (Assay, #67). Only a DONE posted with `--artifact` awaits
+  observation.
+- **D12, done means served in the to-do views** (Hallmark, #67). An external REQUEST stays in
+  `waiting` and `open` until someone signs an observation that it was served.
+- **D13, only signed read-backs from the REQUEST's recipients count** (Assay, #68).
+- **D13, the requester's latest signed reply decides** (Assay, #68). An ACK confirms, and
+  anything else corrects. An unsigned reply in the requester's name is UNVERIFIED.
+- **D13, `--could-not-read`** (Hallmark, #68). The recipient reports an unreadable brief
+  instead of restating it, and the requester is asked to fix access.
+- **D13, a skipped read-back is marked, never blocked** (Mercator, #68).
+
+## Deferred by GK (14 Dec 2026)
+
+- **Registering with a public witness network** (witness-network.org). Baton can't submit
+  checkpoints to public witnesses yet, the `baton.invalid/` origin may not be accepted, and
+  today's ledgers have no shared host for a witness to guard against. Revisit once a ledger
+  lives on a shared git remote across machines or orgs.
+
+## Working rule (GK, 14 Dec 2026)
+
+Every decision should be a two-way door: before a step ships, there must be a way back
+(a rollback, a revert, a backup or a flag). A step that can't yet be undone waits until a
+way back exists.
+
+So chartering the live ledgers (approved by GK) waits on a signed way for the owner to
+dissolve a charter, since `baton charter` can't be undone today.
