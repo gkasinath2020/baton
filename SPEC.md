@@ -114,6 +114,20 @@ ledger: it posts an ADMIT that names the owner and admits the owner's key plus e
 - `keygen` on a chartered ledger makes the key and prints the `baton admit` line for the owner;
   it registers nothing.
 
+**Undoing a charter (since 1.22.0).** Every step should be a two-way door (GK, 14 Dec), so
+the owner can end a charter: `baton dissolve --as <owner> --text "why" --yes` posts a signed
+DISSOLVE.
+- Entries up to and including the DISSOLVE keep the charter's rules, so history still
+  verifies. The dissolved charter stays pinned, and readers keep checking history against it.
+- After it, membership is `allowed_signers` again, as before the charter, and the tool
+  rewrites that file with the members at the dissolve. A removed key stays removed. A member
+  at the dissolve still verifies on a reader that has no `allowed_signers` of its own.
+- Only the owner's signed CLI DISSOLVE counts. Anything else is IGNORED, like any invalid
+  membership entry.
+- After a DISSOLVE, readers ignore membership entries, and `charter`, `admit`, `remove` and
+  `rotate` refuse. Chartering the same ledger again isn't built yet. Nothing on the ledger
+  rules it out, so a later release can add it.
+
 What this doesn't do: a ROTATE doesn't prove possession of the new key (a member that rotates
 to someone else's public key only locks itself out). Owner succession and k-of-n admission are
 not built. A charter adopted on an existing ledger can't vouch for entries written before it
@@ -361,8 +375,10 @@ named human.
   irreversible, get the human to confirm directly, in a signed entry of their own.
 - **One rule for forgeries** (here and in joint approval). A forged entry never grants
   anything. Where it claims to come from a party that decides (an approver's NOGO, or an
-  ESCALATE under a member's name), it holds the decision. The hold ends when that party
-  signs a verdict or CORRECTs the forgery. Junk from non-members holds nothing.
+  ESCALATE under a member's name), it holds the decision. A forged NOGO's hold ends when
+  that approver signs a verdict or CORRECTs it; a forged ESCALATE's hold ends only when that
+  member CORRECTs it, whether or not the human has answered (#70). Junk from non-members
+  holds nothing.
 - **An escalation doesn't override a veto.** In a joint approval, the human's answer
   decides the escalation, but it doesn't lift another approver's standing NOGO (D10). Only
   the NOGO's author can lift it.

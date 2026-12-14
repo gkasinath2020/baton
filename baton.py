@@ -36,7 +36,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.21.0"
+__version__ = "1.22.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -67,11 +67,12 @@ ACTS = {
     "ADMIT": (False, False),
     "REMOVE": (False, True),
     "ROTATE": (False, False),
+    "DISSOLVE": (False, True),  # the owner undoes the charter (two-way door, GK 14 Dec)
 }
 #: Acts that change who may sign. The first one on a ledger is its charter: an ADMIT that
 #: names the owner. From the charter on, every entry is checked against the membership the
 #: ledger itself records as of the entry before it, not against the allowed_signers file.
-ADMIN_ACTS = {"ADMIT", "REMOVE", "ROTATE"}
+ADMIN_ACTS = {"ADMIT", "REMOVE", "ROTATE", "DISSOLVE"}
 KEY_TYPES = ("ssh-ed25519", "sk-ssh-ed25519@openssh.com")
 #: An org certificate authority is admitted for a name pattern like ``acme-*`` (#25, D6c):
 #: any agent whose name matches and whose SSH certificate from that CA lists the name.
@@ -308,6 +309,14 @@ def _member_ok(m, need_key=True):
 def apply_admin(state, e, owner):
     """The membership after admin entry ``e``, or (None, why) if ``e`` may not change it.
     ``state``: {(name, ns): {"key", "ca"}}. Signature checks are the caller's (Verifier)."""
+    if e["act"] == "DISSOLVE":
+        if not state:
+            return None, "there is no charter to dissolve"
+        if e.get("members") or e.get("owner"):
+            return None, "a DISSOLVE names no members and no owner"
+        if e["from"] != owner:
+            return None, f"only the owner ({owner}) may dissolve the charter"
+        return dict(state), None
     members = e.get("members") or []
     if not members:
         return None, "names no members"
@@ -399,6 +408,10 @@ class Verifier:
         self.assume_pin = assume_pin
         self.rejected = []
         self.entries, self.charter, self.owner = entries, None, None
+        # GK, 14 Dec: every step a two-way door. A valid DISSOLVE by the owner ends the
+        # charter: entries up to it keep the charter's rules, later ones go back to
+        # allowed_signers. Afterwards ``charter`` is None and ``past_charter`` keeps it.
+        self.dissolved, self.past_charter = None, None
         self.pinned_now = False
         self.unconfirmed = None
         self.ignored = {}  # seq -> why an admin entry was ignored
@@ -408,6 +421,10 @@ class Verifier:
         state = None
         for e in entries:
             if e["act"] not in ADMIN_ACTS:
+                continue
+            if self.dissolved is not None:
+                self.ignored[e["seq"]] = (f"the charter was dissolved at #{self.dissolved['seq']}"
+                                          "; chartering again isn't supported yet")
                 continue
             if e.get("via"):  # Forge, #61: an app key never changes membership
                 self.ignored[e["seq"]] = "posted by an app (via); membership is CLI-only"
@@ -441,7 +458,11 @@ class Verifier:
                 continue
             state = new
             self._versions.append((e["seq"], new))
+            if e["act"] == "DISSOLVE":
+                self.dissolved = e
         self.state = state
+        if self.dissolved is not None:
+            self.past_charter, self.charter = self.charter, None
 
     def _anchor_problem(self, e):
         """Assay, #61: a charter vouches for itself, and a charter signed by a key already in
@@ -484,9 +505,18 @@ class Verifier:
 
     def check(self, e):
         """True/False for a signed entry; None if unsigned (False on a chartered ledger)."""
-        if self.charter is None:
+        c = self.charter or self.past_charter
+        if self.after_dissolve(e):
+            # back to allowed_signers, but the members at the dissolve still sign: a reader
+            # on another host has no allowed_signers of its own (it came from the ledger)
+            sub = signers_for(self.state, e["from"], entry_namespace(e)) if e.get("sig") else {}
+            if sub and not any(r["ca"] for r in sub.values()) and \
+                    check_sig(e, self._file(sub)) is True:
+                return True
             return check_sig(e)
-        if e is self.charter:
+        if c is None:
+            return check_sig(e)
+        if e is c:
             return True
         st = self.state_for(e["seq"])
         if not e.get("sig") or not st:
@@ -494,7 +524,7 @@ class Verifier:
                 return False
             # Hallmark, #61: unsigned history from before the charter stays merely unsigned
             # (verify --strict still fails on it); after the charter, unsigned is BAD.
-            return None if e["seq"] < self.charter["seq"] else False
+            return None if e["seq"] < c["seq"] else False
         sub = signers_for(st, e["from"], entry_namespace(e))
         if not sub:
             return False
@@ -516,7 +546,9 @@ class Verifier:
         """Hallmark, #62: on a pinned charter, an entry under a name that isn't a member
         when it was appended is junk anyone with write access could add (D16): listed, not
         a failure. A bad signature under a member's name stays BAD: that's a forgery."""
-        if self.charter is None or e["seq"] <= self.charter["seq"] or e["act"] in ADMIN_ACTS:
+        c = self.charter or self.past_charter
+        if c is None or e["seq"] <= c["seq"] or e["act"] in ADMIN_ACTS \
+                or self.after_dissolve(e):
             return False
         st = self.state_for(e["seq"])
         if not st or any(signers_for(st, e["from"], ns) for ns in NAMESPACES):
@@ -524,6 +556,9 @@ class Verifier:
         # Assay, #62: a name that was ever admitted (now a tombstone) is not junk: an entry
         # under it after its REMOVE is a forgery or a revoked key at work, so it stays BAD
         return not any(n == e["from"] for (n, _) in st)
+
+    def after_dissolve(self, e):
+        return self.dissolved is not None and e["seq"] > self.dissolved["seq"]
 
     def members(self, at=None):
         return self.state if at is None else self.state_for(at + 1)
@@ -634,6 +669,8 @@ def pin_error(v):
     """Why this ledger's charter can't be trusted here, or None. Nothing is ever pinned
     implicitly: an unpinned charter simply isn't in force (Verifier.unconfirmed)."""
     pin = get_pin()
+    if v.charter is None and v.past_charter is not None and pin == v.past_charter["hash"]:
+        return None  # a dissolved charter this reader pinned: history checks against it
     if v.charter is None:
         return (f"this reader pinned charter {pin[:16]}, but the ledger has no valid charter"
                 if pin else None)
@@ -649,6 +686,14 @@ def write_signers(entries):
     """allowed_signers for tools older than 1.15: every key the ledger ever admitted, so they
     still verify history. They can't see a REMOVE; only 1.15+ readers enforce it."""
     v = verifier(entries)
+    if v.dissolved is not None:
+        # the file is the trust root again: the members at the dissolve, and no removed key
+        tmp = signers_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(f"# charter dissolved at #{v.dissolved['seq']}: this file is the trust "
+                    "root again; members at the dissolve follow\n" + signers_text(v.state))
+        os.replace(tmp, signers_path())
+        return
     if v.charter is None:
         return
     seen, lines = set(), []
@@ -981,6 +1026,10 @@ def admin_problems(e, entries):
     if e["act"] not in ADMIN_ACTS:
         raise BatonError(f"members and owner belong on ADMIT, REMOVE or ROTATE, not {e['act']}")
     v = verifier(entries)
+    if v.dissolved is not None:
+        raise BatonError(f"{e['act']} refused: the charter was dissolved at "
+                         f"#{v.dissolved['seq']}, and chartering again isn't supported yet. "
+                         f"Members are whoever is in {signers_path()} again")
     if v.charter is None:
         why = charter_problems(e)
         if not why:
@@ -1753,7 +1802,13 @@ def escalation_problem(seq, entries):
         if v.check(esc) is not True:
             # one rule with joint approval (Assay, #66): a forgery never grants, but one in
             # a deciding party's name holds until that party signs or CORRECTs
-            if ans is None or ans["act"] != "CORRECT":
+            # #70: look for the named member's withdrawal directly. escalation_state puts the
+            # human's answer first, which used to hide this CORRECT and leave the thread stuck
+            withdrawn = any(
+                e["act"] == "CORRECT" and e.get("re") == x and e["from"] == esc["from"]
+                and not e.get("via") and e["seq"] not in junk and v.check(e) is True
+                for e in entries if e["seq"] > x)
+            if not withdrawn:
                 return (f"held: #{x} is an unverified ESCALATE from {esc['from']}: "
                         f"{esc['from']} must CORRECT it (signed, from the CLI) if it isn't "
                         "theirs, or post it again signed")
@@ -2225,7 +2280,7 @@ def _warn_interested_relay(a):
 def cmd_post(a):
     if a.act.upper() in ADMIN_ACTS:
         raise BatonError(f"post {a.act.upper()} with 'baton charter', 'baton admit', "
-                         "'baton remove' or 'baton rotate'")
+                         "'baton remove', 'baton rotate' or 'baton dissolve'")
     text = a.text
     if text == "-":
         text = sys.stdin.read().strip()
@@ -2402,15 +2457,18 @@ def signers_file_members(path):
 
 def cmd_charter(a):
     entries = load()
-    if verifier(entries).charter is not None:
+    v0 = verifier(entries)
+    if v0.charter is not None:
         raise BatonError("this ledger already has a charter; see 'baton members'")
+    if v0.dissolved is not None:
+        raise BatonError(f"this ledger's charter was dissolved at #{v0.dissolved['seq']}; "
+                         "chartering again isn't supported yet")
     kp = key_path(a.as_)
     if not os.path.exists(kp + ".pub"):
         raise BatonError(f"no key for {a.as_}: run 'baton keygen --as {a.as_}' first")
     bad, unsigned, _ = signature_report(entries)
     if bad:
-        raise BatonError(f"entries {bad} already verify BAD; fix that before chartering (a "
-                         "charter can't be undone)")
+        raise BatonError(f"entries {bad} already verify BAD; fix that before chartering")
     if unsigned:
         print(f"note: entries {unsigned} are unsigned. They stay unsigned after the charter: "
               "verify passes, verify --strict fails on them. Every entry after the charter "
@@ -2433,6 +2491,25 @@ def cmd_admit(a):
     if a.ca:
         m["ca"] = True
     _post_admin(_admin_entry(a, "ADMIT", [m]), load())
+
+
+def cmd_dissolve(a):
+    """GK, 14 Dec: a charter must be undoable. The owner posts a signed DISSOLVE; from the
+    next entry on, members are whoever is in allowed_signers again (rewritten with the
+    members at the dissolve). History up to it keeps the charter's rules."""
+    entries = load()
+    v = verifier(entries)
+    if v.charter is None:
+        raise BatonError("this ledger has no charter in force to dissolve")
+    if not a.yes:
+        raise BatonError(f"this ends charter #{v.charter['seq']}: after it, anyone who can "
+                         f"write {signers_path()} can add a key again, and chartering again "
+                         "isn't supported yet. Re-run with --yes to dissolve")
+    e = _admin_entry(a, "DISSOLVE", [])
+    del e["members"]
+    _post_admin(e, entries)
+    print(f"charter #{v.charter['seq']} dissolved. Members are whoever is in "
+          f"{signers_path()} again; the members at the dissolve keep signing")
 
 
 def cmd_remove(a):
@@ -2513,6 +2590,10 @@ def retire_key(old, target, tag):
 def cmd_members(a):
     entries = load()
     v = verifier(entries)
+    if v.dissolved is not None:
+        print(f"charter #{v.past_charter['seq']} (owner {v.owner}) was dissolved at "
+              f"#{v.dissolved['seq']}; members are whoever is in {signers_path()} again")
+        return
     if v.charter is None:
         print("(no charter: members are whoever is in " + signers_path() + "; "
               "'baton charter --as OWNER' moves membership onto the ledger)")
@@ -2797,6 +2878,9 @@ def cmd_verify(a):
         print(f"membership: charter #{v.charter['seq']} {v.charter['hash'][:16]}, owner "
               f"{v.owner}, {len(v.state)} key(s); "
               + (f"BROKEN: {pin_err}" if pin_err else f"pinned in {pin_path()}"))
+    elif v.dissolved is not None:
+        print(f"membership: charter #{v.past_charter['seq']} dissolved at "
+              f"#{v.dissolved['seq']}; allowed_signers again")
     elif pin_err:
         print(f"membership: BROKEN: {pin_err}")
     if v.unconfirmed is not None and v.charter is None:
@@ -3184,6 +3268,12 @@ def main(argv=None):
     s.add_argument("--mcp", action="store_true")
     s.add_argument("--text")
     s.set_defaults(fn=cmd_rotate)
+    s = sub.add_parser("dissolve", help="owner: end the charter; membership goes back to "
+                       "allowed_signers, history keeps its rules")
+    s.add_argument("--as", dest="as_", required=True, help="the owner")
+    s.add_argument("--text", required=True, help="why")
+    s.add_argument("--yes", action="store_true", help="confirm")
+    s.set_defaults(fn=cmd_dissolve)
     s = sub.add_parser("members", help="who may sign, from the ledger's charter on (#25)")
     s.add_argument("--at", type=int, help="as of entry N")
     s.set_defaults(fn=cmd_members)
