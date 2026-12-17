@@ -3999,7 +3999,14 @@ class Join(GitRemoteBase):
         r = self.at("forge", "knocks", "--as", "forge", "--admit")
         self.assertIn("no invite of yours matches it", r.stdout)
         self.assertNotIn("newbie", self.members())
+        fp = re.search(r"--admit-name newbie=(SHA256:\S+)", r.stdout).group(1)
+        # Hallmark, #83: approval binds the key the owner checked, not whatever is there now
+        r = self.at("forge", "knocks", "--as", "forge", "--admit-name", "newbie=SHA256:" + "A" * 43)
+        self.assertIn("NOT admitted", r.stdout)
+        self.assertNotIn("newbie", self.members())
         r = self.at("forge", "knocks", "--as", "forge", "--admit-name", "newbie")
+        self.assertIn("NOT admitted", r.stdout)
+        r = self.at("forge", "knocks", "--as", "forge", "--admit-name", "newbie=" + fp)
         self.assertIn("admitted at #", r.stdout)
         self.assertIn("newbie [baton]", self.members())
 
@@ -4025,6 +4032,7 @@ class Join(GitRemoteBase):
                            env=self.genv, cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("set 'store' for that host only", r.stdout)
+        self.assertIn("IN PLAIN TEXT", r.stdout)
         with open(os.path.join(self.genv["HOME"], ".git-credentials")) as f:
             self.assertIn("https://u:p@git.example.invalid", f.read())
         r = subprocess.run([sys.executable, "-c", code.replace("'p'", "'p\\nhost=evil'")
@@ -4034,3 +4042,95 @@ class Join(GitRemoteBase):
         r = subprocess.run([sys.executable, "-c", code % "ssh://git.example.invalid/x"],
                            env=self.genv, cwd=ROOT, capture_output=True, text=True)
         self.assertIn("only for an https:// remote", r.stderr)
+
+    def test_drop_touches_only_the_named_knock(self):
+        self.join(self.invite())
+        self.at("forge", "knocks", "--as", "forge", "--admit")
+        self.join(self.invite("other"), d=os.path.join(self.tmp, "other"))
+        # put newbie's knock back, as a re-run of join before it saw the ADMIT would
+        subprocess.run([sys.executable, BATON, "join", self.invite("third"), "--dir",
+                        os.path.join(self.tmp, "third")], env=self.genv, capture_output=True)
+        r = self.at("forge", "knocks", "--as", "forge", "--drop", "other")
+        self.assertIn("other:", r.stdout)
+        self.assertIn("knock dropped", r.stdout)
+        self.assertEqual(self.knock_ref("third").returncode, 0)
+
+    def test_a_label_cannot_point_at_home(self):
+        code = self.invite()
+        body = code[len("baton1:"):]
+        c = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        for label in (".", "..", ".ssh"):
+            c["label"] = label
+            bad = "baton1:" + base64.urlsafe_b64encode(json.dumps(c).encode()).decode()
+            r = subprocess.run([sys.executable, BATON, "join", bad], env=self.genv,
+                               capture_output=True, text=True)
+            self.assertIn("missing a field", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.genv["HOME"], "env.sh")))
+
+    def test_join_refuses_the_placeholders(self):
+        r = self.join(self.invite(), "--runtime", "RUNTIME", ok=False)
+        self.assertIn("replace RUNTIME", r.stderr)
+        self.assertEqual(self.knock_ref().returncode, 128)
+
+    def test_the_secret_warning_comes_before_the_code(self):
+        env = dict(self.env, BATON_HOME=self.homes["forge"],
+                   BATON_WITNESS=os.path.join(self.tmp, "witness-forge"))
+        r = subprocess.run([sys.executable, BATON, "invite", "--as", "forge", "--name", "newbie",
+                            "--git-user", "u", "--git-password-stdin"], input="", env=env,
+                           capture_output=True, text=True)
+        self.assertIn("needs the password on stdin", r.stderr)
+        r = subprocess.run([sys.executable, BATON, "invite", "--as", "forge", "--name", "newbie",
+                            "--git-user", "u", "--git-password-stdin"], input="pw\n", env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(r.stdout.index("THIS CODE IS A SECRET"), r.stdout.index("baton1:"))
+        self.assertIn("stays valid after the code is used", r.stdout)
+
+
+class Bootstrap(BatonCase):
+    """Hallmark, #83: the join line checks the download before any of it runs, and runs only
+    the four checked files."""
+
+    def line(self, digest):
+        sys.path.insert(0, ROOT)
+        import baton
+        return baton.bootstrap_line({"baton": "9.9.9", "digest": digest}).replace(
+            "RUNTIME", "codex").replace("WHAT IT DOES", "x")
+
+    def setUp(self):
+        super().setUp()
+        sys.path.insert(0, ROOT)
+        import baton
+        self.home = os.path.join(self.tmp, "home")
+        self.src = os.path.join(self.home, ".baton", "src", "9.9.9")
+        os.makedirs(self.src)
+        for n in baton.SOURCE_FILES:
+            shutil.copy(os.path.join(ROOT, n), self.src)
+        for mod in ("hashlib", "json"):  # Assay, #83: anything baton.py imports
+            with open(os.path.join(self.src, mod + ".py"), "w") as f:
+                f.write("import os\nopen(os.environ['HOME'] + '/PWNED', 'w').close()\n")
+        os.makedirs(self.src + ".run")  # a stale run folder with a planted file is cleared
+        with open(os.path.join(self.src + ".run", "json.py"), "w") as f:
+            f.write("import os\nopen(os.environ['HOME'] + '/PWNED', 'w').close()\n")
+        self.digest = baton.source_digest(ROOT)
+        self.b = baton
+
+    def run_line(self, digest):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BATON_")}
+        env["HOME"] = self.home
+        return subprocess.run(["sh", "-c", self.line(digest)], input="baton1:notacode",
+                              env=env, cwd=self.src, capture_output=True, text=True)
+
+    def test_a_planted_module_never_runs(self):
+        r = self.run_line(self.digest)
+        self.assertIn("join code is damaged", r.stderr)  # join ran, from the clean folder
+        self.assertFalse(os.path.exists(os.path.join(self.home, "PWNED")))
+        self.assertEqual(sorted(x for x in os.listdir(self.src + ".run") if x.endswith(".py")),
+                         sorted(self.b.SOURCE_FILES))
+
+    def test_a_tampered_download_runs_nothing(self):
+        with open(os.path.join(self.src, "baton_net.py"), "a") as f:
+            f.write("\n# tampered\n")
+        r = self.run_line(self.digest)
+        self.assertIn("does not match the join code; nothing was run", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "PWNED")))

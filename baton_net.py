@@ -108,12 +108,13 @@ def _cache():
     return path
 
 
-def _git(args, stdin=None, bare=True, who="baton"):
+def _git(args, stdin=None, bare=True, who="baton", cwd=None):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL=ALLOWED_PROTOCOLS,
                GIT_AUTHOR_NAME=who, GIT_AUTHOR_EMAIL=f"{who}@baton.invalid",
                GIT_COMMITTER_NAME=who, GIT_COMMITTER_EMAIL=f"{who}@baton.invalid")
     cmd = ["git"] + (["--git-dir", os.path.join(baton.home(), "remote.git")] if bare else [])
-    return subprocess.run(cmd + args, input=stdin, capture_output=True, timeout=120, env=env)
+    return subprocess.run(cmd + args, input=stdin, capture_output=True, timeout=120, env=env,
+                          cwd=cwd)
 
 
 def fetch():
@@ -364,15 +365,19 @@ def save_credentials(url, username, password):
             raise baton.BatonError("the join code's git login is malformed")
     base = f"https://{u.hostname}" + (f":{u.port}" if u.port else "")
     note = ""
-    have = _git(["config", "--get-urlmatch", "credential.helper", url], bare=False)
+    # cwd "/": not inside some other repository, whose own credential.helper would be found
+    # and run, and would stop the store setup (Assay, #83)
+    have = _git(["config", "--get-urlmatch", "credential.helper", url], bare=False, cwd="/")
     if not have.stdout.strip():
-        r = _git(["config", "--global", f"credential.{base}.helper", "store"], bare=False)
+        r = _git(["config", "--global", f"credential.{base}.helper", "store"], bare=False,
+                 cwd="/")
         if r.returncode:
             raise baton.BatonError("couldn't set a git credential helper: "
                                    + r.stderr.decode(errors="replace").strip())
-        note = (f"no git credential helper was set for {base}; set 'store' for that host only "
-                "(a file readable only by you, ~/.git-credentials)")
-    r = _git(["credential", "approve"], bare=False, stdin=(
+        note = (f"no git credential helper was set for {base}; set 'store' for that host only. "
+                "The password is saved IN PLAIN TEXT in ~/.git-credentials (readable only by "
+                "you); set a keychain helper first to avoid this")
+    r = _git(["credential", "approve"], bare=False, cwd="/", stdin=(
         f"protocol=https\nhost={u.hostname}" + (f":{u.port}" if u.port else "")
         + f"\npath={u.path.lstrip('/')}\nusername={username}\npassword={password}\n\n"
     ).encode())

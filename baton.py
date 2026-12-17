@@ -3055,6 +3055,7 @@ JOIN_PREFIX = "baton1:"
 SOURCE_FILES = ("baton.py", "baton_net.py", "baton_crypto.py", "baton_mcp.py")
 SOURCE_REPO = "https://github.com/gkasinath2020/baton"
 DURATION = re.compile(r"^(\d{1,6})([smhd])$")
+PLACEHOLDER_RT, PLACEHOLDER_TEXT = "RUNTIME", "WHAT IT DOES"
 
 
 def parse_duration(text):
@@ -3069,8 +3070,12 @@ def source_digest(d=None):
     d = d or os.path.dirname(os.path.abspath(__file__))
     h = hashlib.sha256()
     for n in SOURCE_FILES:
-        with open(os.path.join(d, n), "rb") as f:
-            h.update(f.read())
+        try:
+            with open(os.path.join(d, n), "rb") as f:
+                h.update(f.read())
+        except FileNotFoundError:  # Mira, #83
+            raise BatonError(f"{n} is missing from {d}: an invite pins all of "
+                             f"{', '.join(SOURCE_FILES)}, so install the whole release")
     return h.hexdigest()
 
 
@@ -3113,7 +3118,7 @@ def ledger_label():
     h = os.path.realpath(home())
     base = os.path.basename(os.path.dirname(h)) if os.path.basename(h) == "ledger" \
         else os.path.basename(h)
-    return re.sub(r"[^a-z0-9._-]", "-", base.lower()).strip(".-") or "baton"
+    return re.sub(r"[^a-z0-9._-]", "-", base.lower()).strip("._-")[:64] or "baton"
 
 
 def make_join_code(c):
@@ -3135,7 +3140,7 @@ def parse_join_code(code):
     ok = (isinstance(c.get("url"), str) and NAME.match(str(c.get("name", "")))
           and re.fullmatch(r"[0-9a-f]{64}", str(c.get("charter", "")))
           and re.fullmatch(r"[0-9a-f]{64}", str(c.get("secret", "")))
-          and re.fullmatch(r"[a-z0-9._-]{1,64}", str(c.get("label", ""))))
+          and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", str(c.get("label", ""))))  # Assay
     if not ok:
         raise BatonError("this join code is missing a field (url, name, charter, secret, label)")
     import baton_net
@@ -3148,14 +3153,22 @@ def bootstrap_line(c):
     joins. The check runs before any of the fetched code does."""
     ver = c["baton"]
     files = ",".join(repr(n) for n in SOURCE_FILES)
-    check = ("import hashlib;h=hashlib.sha256();"
-             f"[h.update(open(n,'rb').read()) for n in ({files})];print(h.hexdigest())")
+    # The check runs under -I (no current directory or PYTHON* variables on the path), so
+    # nothing in the download runs while it is hashed (Hallmark, #83). It reads the four files
+    # once, and only if their hash matches writes those same bytes to a clean folder, which is
+    # what runs: a stray file in the download (a planted hashlib.py) is never on the path.
+    check = ("import hashlib,os,shutil,sys;s,v,w=sys.argv[1:4];"
+             f"b=[open(os.path.join(s,n),'rb').read() for n in ({files})];"
+             "h=hashlib.sha256();[h.update(x) for x in b];"
+             "(shutil.rmtree(v,ignore_errors=True),os.makedirs(v),[open(os.path.join(v,n),'wb').write(x) for n,x in "
+             f"zip(({files}),b)]) if h.hexdigest()==w else sys.exit(1)")
     d = f"$HOME/.baton/src/{ver}"
     return (f'd="{d}"; [ -d "$d" ] || git clone -q --depth 1 --branch v{ver} {SOURCE_REPO} "$d" '
-            f'&& [ "$(cd "$d" && python3 -c "{check}")" = {c["digest"]} ] '
+            f'&& python3 -I -c "{check}" "$d" "$d.run" {c["digest"]} '
             '|| { echo "baton: the download failed or does not match the join code; nothing '
             'was run" >&2; false; } '
-            f'&& python3 "$d/baton.py" join - --runtime RUNTIME --text "WHAT IT DOES" --wait 15m')
+            f'&& python3 -E "$d.run/baton.py" join - --runtime {PLACEHOLDER_RT} '
+            f'--text "{PLACEHOLDER_TEXT}" --wait 15m')
 
 
 def cmd_invite(a):
@@ -3189,16 +3202,21 @@ def cmd_invite(a):
     record_invite({"invite": iid, "name": a.name, "secret": secret, "expires": int(expires),
                    "made": int(time.time()), "by": a.as_})
     code = make_join_code(c)
-    print(f"invite {iid} for {a.name}, single use, expires "
-          + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(expires)))
+    until = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(expires))
+    print(f"invite {iid} for {a.name}, single use, expires {until}")
+    print(f"\nTHIS CODE IS A SECRET. Until {until} or first use, anyone who has it can join as "
+          f"{a.name}."
+          + (" It also holds a git password, which stays valid after the code is used: anyone "
+             "who saw the code can read and write the remote until you rotate that password."
+             if a.git_user else "")
+          + " Send it the way you'd send a password. Don't paste it into chat logs, tickets or "
+          "anything you can't delete; an agent should get it on stdin ('baton join -').")
     print("\njoin code (give it to the joining agent or person):\n" + code)
-    print("\non the new machine, the code on stdin (a person: paste it, then Ctrl-D):\n"
-          + bootstrap_line(c))
+    print(f"\non the new machine, with the code on stdin (a person: paste it, then Ctrl-D). "
+          f"Replace {PLACEHOLDER_RT} (e.g. claude-code, codex, gemini-cli) and "
+          f"{PLACEHOLDER_TEXT!r} first:\n" + bootstrap_line(c))
     print(f"\nthen, here: baton knocks --as {a.as_} --admit   (admits a knock that matches "
           "this invite; nothing is admitted without it)")
-    print("\nTHIS CODE IS A SECRET: anyone who has it can join as " + a.name + " until it is "
-          "used or expires" + (", and it holds a git password" if a.git_user else "")
-          + ". Send it the way you'd send a password.")
 
 
 def _write_env(base, src):
@@ -3226,6 +3244,9 @@ def _admitted(name, pub):
 def cmd_join(a):
     import baton_net
     code = sys.stdin.read() if a.code == "-" else a.code
+    if a.runtime == PLACEHOLDER_RT or a.text == PLACEHOLDER_TEXT:
+        raise BatonError(f"replace {PLACEHOLDER_RT} and {PLACEHOLDER_TEXT!r} with what runs this "
+                         "agent (e.g. claude-code, codex) and one line on what it does")
     c = parse_join_code(code)
     name = c["name"]
     if a.as_ and a.as_ != name:
@@ -3318,7 +3339,7 @@ def knock_problem(k, name, v, invites):
             spent = f"its invite {inv['invite']} expired"
         else:
             return None, inv
-    return spent or "no invite of yours matches it (pending: approve with --admit-name)", None
+    return spent or "no invite of yours matches it", None
 
 
 def cmd_knocks(a):
@@ -3345,7 +3366,12 @@ def cmd_knocks(a):
             fp = " " + fingerprint(parse_pubkey(str(k.get("key", ""))))
         except BatonError:
             pass
-        approve = a.admit_name and name in a.admit_name and why and why.startswith("no invite")
+        want = dict(x.partition("=")[::2] for x in a.admit_name or [])
+        approve = name in want and why and why.startswith("no invite")
+        if approve and want[name] != fp.strip():
+            print(f"{name}:{fp} NOT admitted: you checked {want[name] or 'no fingerprint'}, but "
+                  "the knock now carries this key. Check again with the joiner")
+            continue
         if (a.admit and not why) or approve:
             if a.as_ != v.owner:
                 raise BatonError(f"only the owner ({v.owner}) can admit")
@@ -3358,15 +3384,18 @@ def cmd_knocks(a):
             baton_net.delete_knock(name)
             print(f"{name}:{fp} admitted at #{e['seq']}")
         elif why and why.startswith("already a member with this key"):
-            if a.admit or a.drop:
+            if a.admit or name in (a.drop or []):  # Mira, #83: only the named knock
                 baton_net.delete_knock(name)
             print(f"{name}:{fp} already a member" + (" (knock removed)" if a.admit else ""))
         elif a.drop and name in a.drop:
             baton_net.delete_knock(name)
             print(f"{name}:{fp} knock dropped")
         else:
+            hint = (f"; if you've checked this fingerprint with {name}: baton knocks --as "
+                    f"{a.as_} --admit-name {name}={fp.strip()}"
+                    if why and why.startswith("no invite") and fp else "")
             print(f"{name}:{fp} " + (f"valid invite {inv['invite']} (run with --admit)"
-                                       if not why else why))
+                                       if not why else why + hint))
 
 
 def doorbell(e):
@@ -4015,8 +4044,9 @@ def main(argv=None):
                        "invites (#82)")
     s.add_argument("--as", dest="as_", required=True)
     s.add_argument("--admit", action="store_true", help="admit every knock with a valid invite")
-    s.add_argument("--admit-name", action="append", metavar="NAME",
-                   help="admit this knock although no invite matches (you checked it)")
+    s.add_argument("--admit-name", action="append", metavar="NAME=SHA256:FP",
+                   help="admit this knock although no invite matches, only if its key has "
+                   "the fingerprint you checked with the joiner")
     s.add_argument("--drop", action="append", metavar="NAME", help="delete this knock")
     s.set_defaults(fn=cmd_knocks)
     s = sub.add_parser("remove", help="owner: remove a member key; their past entries stay "
