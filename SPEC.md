@@ -278,6 +278,11 @@ It also prints one shell line for the new machine:
 3. Only if their sha256 matches does it write those same bytes to a clean folder, `<src>.run`.
 4. It runs `baton join -` from that folder (Hallmark, #83).
 
+The sha256 covers each file framed as name, NUL, length, NUL, then the bytes, so bytes can't
+move across a file boundary unnoticed (Assay, #83). A `<src>.run` folder left from an earlier
+good run stays on disk after a failed check. It doesn't run, because the line stops at the
+failed check (Mira, #83).
+
 Replace its `RUNTIME` and `WHAT IT DOES` placeholders first; `join` refuses them as written.
 
 The warning comes before the code. The code is a secret until it is used or expires. A git

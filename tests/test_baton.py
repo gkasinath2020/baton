@@ -4109,9 +4109,7 @@ class Bootstrap(BatonCase):
         for mod in ("hashlib", "json"):  # Assay, #83: anything baton.py imports
             with open(os.path.join(self.src, mod + ".py"), "w") as f:
                 f.write("import os\nopen(os.environ['HOME'] + '/PWNED', 'w').close()\n")
-        os.makedirs(self.src + ".run")  # a stale run folder with a planted file is cleared
-        with open(os.path.join(self.src + ".run", "json.py"), "w") as f:
-            f.write("import os\nopen(os.environ['HOME'] + '/PWNED', 'w').close()\n")
+
         self.digest = baton.source_digest(ROOT)
         self.b = baton
 
@@ -4122,11 +4120,25 @@ class Bootstrap(BatonCase):
                               env=env, cwd=self.src, capture_output=True, text=True)
 
     def test_a_planted_module_never_runs(self):
+        os.makedirs(self.src + ".run")  # a stale run folder with a planted file is cleared
+        with open(os.path.join(self.src + ".run", "json.py"), "w") as f:
+            f.write("import os\nopen(os.environ['HOME'] + '/PWNED', 'w').close()\n")
         r = self.run_line(self.digest)
         self.assertIn("join code is damaged", r.stderr)  # join ran, from the clean folder
         self.assertFalse(os.path.exists(os.path.join(self.home, "PWNED")))
         self.assertEqual(sorted(x for x in os.listdir(self.src + ".run") if x.endswith(".py")),
                          sorted(self.b.SOURCE_FILES))
+
+    def test_bytes_moved_across_a_file_boundary_are_refused(self):
+        a, b = (os.path.join(self.src, n) for n in ("baton_crypto.py", "baton_mcp.py"))
+        x, y = open(a, "rb").read(), open(b, "rb").read()
+        with open(a, "wb") as f:
+            f.write(x[:-90])
+        with open(b, "wb") as f:
+            f.write(x[-90:] + y)
+        r = self.run_line(self.digest)
+        self.assertIn("does not match the join code; nothing was run", r.stderr)
+        self.assertFalse(os.path.exists(self.src + ".run"))
 
     def test_a_tampered_download_runs_nothing(self):
         with open(os.path.join(self.src, "baton_net.py"), "a") as f:

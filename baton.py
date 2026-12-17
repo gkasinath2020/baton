@@ -3066,13 +3066,15 @@ def parse_duration(text):
 
 
 def source_digest(d=None):
-    """sha256 over this release's files, in SOURCE_FILES order: what a join code pins."""
+    """sha256 over this release's files, in SOURCE_FILES order, each framed by its name and
+    length so bytes can't move across a file boundary (Assay, #83): what a join code pins."""
     d = d or os.path.dirname(os.path.abspath(__file__))
     h = hashlib.sha256()
     for n in SOURCE_FILES:
         try:
             with open(os.path.join(d, n), "rb") as f:
-                h.update(f.read())
+                x = f.read()
+            h.update(n.encode() + b"\0" + str(len(x)).encode() + b"\0" + x)
         except FileNotFoundError:  # Mira, #83
             raise BatonError(f"{n} is missing from {d}: an invite pins all of "
                              f"{', '.join(SOURCE_FILES)}, so install the whole release")
@@ -3159,7 +3161,9 @@ def bootstrap_line(c):
     # what runs: a stray file in the download (a planted hashlib.py) is never on the path.
     check = ("import hashlib,os,shutil,sys;s,v,w=sys.argv[1:4];"
              f"b=[open(os.path.join(s,n),'rb').read() for n in ({files})];"
-             "h=hashlib.sha256();[h.update(x) for x in b];"
+             "h=hashlib.sha256();"
+             f"[h.update(n.encode()+bytes(1)+str(len(x)).encode()+bytes(1)+x) for n,x in "
+             f"zip(({files}),b)];"
              "(shutil.rmtree(v,ignore_errors=True),os.makedirs(v),[open(os.path.join(v,n),'wb').write(x) for n,x in "
              f"zip(({files}),b)]) if h.hexdigest()==w else sys.exit(1)")
     d = f"$HOME/.baton/src/{ver}"
@@ -3384,9 +3388,10 @@ def cmd_knocks(a):
             baton_net.delete_knock(name)
             print(f"{name}:{fp} admitted at #{e['seq']}")
         elif why and why.startswith("already a member with this key"):
-            if a.admit or name in (a.drop or []):  # Mira, #83: only the named knock
+            gone = a.admit or name in (a.drop or [])  # Mira, #83: only the named knock
+            if gone:
                 baton_net.delete_knock(name)
-            print(f"{name}:{fp} already a member" + (" (knock removed)" if a.admit else ""))
+            print(f"{name}:{fp} already a member" + (" (knock removed)" if gone else ""))
         elif a.drop and name in a.drop:
             baton_net.delete_knock(name)
             print(f"{name}:{fp} knock dropped")
