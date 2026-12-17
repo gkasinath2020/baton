@@ -25,9 +25,11 @@ import difflib
 import fcntl
 import fnmatch
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import sys
@@ -36,7 +38,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.24.0"
+__version__ = "1.25.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -134,6 +136,10 @@ TOUCHES = {
         "cmd_remote": "removes $BATON_HOME/remote.json again if the remote can't be reached "
                       "right after 'baton remote set'",
         "retire_key": "renames your old key to <key>.retired-<seq> after 'baton rotate'",
+        "record_invite": "$BATON_WITNESS/<ledger id>/invites.jsonl (append only, mode 600): "
+                         "each invite's name, secret and expiry, and when it was used (#82)",
+        "_write_env": "'baton join': creates <dir>/ledger, keys and witness, and writes "
+                      "<dir>/env.sh if it doesn't exist (#82)",
     },
     "runs": {
         "_ssh_keygen": "ssh-keygen (OpenSSH): -t ed25519 to make a key, -Y sign, -Y verify",
@@ -3044,6 +3050,359 @@ def cmd_pin(a):
              "\n(the ledger has no charter yet; verify will fail until it does)"))
 
 
+# ---------------------------------------------------------------- invite and join (#82)
+JOIN_PREFIX = "baton1:"
+SOURCE_FILES = ("baton.py", "baton_net.py", "baton_crypto.py", "baton_mcp.py")
+SOURCE_REPO = "https://github.com/gkasinath2020/baton"
+DURATION = re.compile(r"^(\d{1,6})([smhd])$")
+PLACEHOLDER_RT, PLACEHOLDER_TEXT = "RUNTIME", "WHAT IT DOES"
+
+
+def parse_duration(text):
+    m = DURATION.match((text or "").strip())
+    if not m:
+        raise BatonError(f"{text!r}: give a duration like 30m, 24h or 7d")
+    return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def source_digest(d=None):
+    """sha256 over this release's files, in SOURCE_FILES order, each framed by its name and
+    length so bytes can't move across a file boundary (Assay, #83): what a join code pins."""
+    d = d or os.path.dirname(os.path.abspath(__file__))
+    h = hashlib.sha256()
+    for n in SOURCE_FILES:
+        try:
+            with open(os.path.join(d, n), "rb") as f:
+                x = f.read()
+            h.update(n.encode() + b"\0" + str(len(x)).encode() + b"\0" + x)
+        except FileNotFoundError:  # Mira, #83
+            raise BatonError(f"{n} is missing from {d}: an invite pins all of "
+                             f"{', '.join(SOURCE_FILES)}, so install the whole release")
+    return h.hexdigest()
+
+
+def invites_path():
+    return os.path.join(witness_dir(), ledger_id(), "invites.jsonl")
+
+
+def record_invite(rec):
+    os.makedirs(os.path.dirname(invites_path()), mode=0o700, exist_ok=True)
+    fd = os.open(invites_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def load_invites():
+    """{invite id: record}, each with 'used' set once a knock spent it."""
+    out = {}
+    try:
+        with open(invites_path(), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("invite"):
+                    out[r["invite"]] = dict(r)
+                elif r.get("used") in out:
+                    out[r["used"]]["used"] = r.get("seq", True)
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def knock_mac(secret, name, key, charter):
+    return hmac.new(bytes.fromhex(secret), f"baton-knock\n{name}\n{key}\n{charter}".encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def ledger_label():
+    h = os.path.realpath(home())
+    base = os.path.basename(os.path.dirname(h)) if os.path.basename(h) == "ledger" \
+        else os.path.basename(h)
+    return re.sub(r"[^a-z0-9._-]", "-", base.lower()).strip("._-")[:64] or "baton"
+
+
+def make_join_code(c):
+    return JOIN_PREFIX + base64.urlsafe_b64encode(
+        json.dumps(c, separators=(",", ":"), sort_keys=True).encode()).decode().rstrip("=")
+
+
+def parse_join_code(code):
+    code = (code or "").strip()
+    if not code.startswith(JOIN_PREFIX):
+        raise BatonError(f"a join code starts with {JOIN_PREFIX}")
+    body = code[len(JOIN_PREFIX):]
+    try:
+        c = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    except ValueError:
+        c = None
+    if not isinstance(c, dict) or c.get("v") != 1:
+        raise BatonError("this join code is damaged, or from a newer Baton")
+    ok = (isinstance(c.get("url"), str) and NAME.match(str(c.get("name", "")))
+          and re.fullmatch(r"[0-9a-f]{64}", str(c.get("charter", "")))
+          and re.fullmatch(r"[0-9a-f]{64}", str(c.get("secret", "")))
+          and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", str(c.get("label", ""))))  # Assay
+    if not ok:
+        raise BatonError("this join code is missing a field (url, name, charter, secret, label)")
+    import baton_net
+    baton_net.check_url(c["url"])
+    return c
+
+
+def bootstrap_line(c):
+    """One shell line that fetches this release, checks it is the one the code names, then
+    joins. The check runs before any of the fetched code does."""
+    ver = c["baton"]
+    files = ",".join(repr(n) for n in SOURCE_FILES)
+    # The check runs under -I (no current directory or PYTHON* variables on the path), so
+    # nothing in the download runs while it is hashed (Hallmark, #83). It reads the four files
+    # once, and only if their hash matches writes those same bytes to a clean folder, which is
+    # what runs: a stray file in the download (a planted hashlib.py) is never on the path.
+    check = ("import hashlib,os,shutil,sys;s,v,w=sys.argv[1:4];"
+             f"b=[open(os.path.join(s,n),'rb').read() for n in ({files})];"
+             "h=hashlib.sha256();"
+             f"[h.update(n.encode()+bytes(1)+str(len(x)).encode()+bytes(1)+x) for n,x in "
+             f"zip(({files}),b)];"
+             "(shutil.rmtree(v,ignore_errors=True),os.makedirs(v),[open(os.path.join(v,n),'wb').write(x) for n,x in "
+             f"zip(({files}),b)]) if h.hexdigest()==w else sys.exit(1)")
+    d = f"$HOME/.baton/src/{ver}"
+    return (f'd="{d}"; [ -d "$d" ] || git clone -q --depth 1 --branch v{ver} {SOURCE_REPO} "$d" '
+            f'&& python3 -I -c "{check}" "$d" "$d.run" {c["digest"]} '
+            '|| { echo "baton: the download failed or does not match the join code; nothing '
+            'was run" >&2; false; } '
+            f'&& python3 -E "$d.run/baton.py" join - --runtime {PLACEHOLDER_RT} '
+            f'--text "{PLACEHOLDER_TEXT}" --wait 15m')
+
+
+def cmd_invite(a):
+    import baton_net
+    if not baton_net.config():
+        raise BatonError("invites are for a ledger with a remote: 'baton remote set <url>' first")
+    baton_net.sync()
+    v = verifier(load())
+    if v.charter is None:
+        raise BatonError("invites need a charter: the owner admits joiners ('baton charter')")
+    if a.as_ != v.owner:
+        raise BatonError(f"only the owner ({v.owner}) can admit, so only the owner invites")
+    if pin_error(v):
+        raise BatonError("this reader's pin doesn't match the charter: " + pin_error(v))
+    if not NAME.match(a.name):
+        raise BatonError("agent names are lowercase letters, digits, - and _ (max 32)")
+    if (v.state or {}).get((a.name, NAMESPACE), {}).get("key"):
+        raise BatonError(f"{a.name} is already a member; pick another name")
+    ttl = parse_duration(a.ttl)
+    secret = secrets.token_hex(32)
+    iid = hashlib.sha256(bytes.fromhex(secret)).hexdigest()[:12]
+    c = {"v": 1, "url": baton_net.config()["url"], "charter": v.charter["hash"],
+         "owner": v.owner, "name": a.name, "secret": secret, "label": ledger_label(),
+         "baton": __version__, "digest": source_digest()}
+    if a.git_user:
+        pw = sys.stdin.readline().rstrip("\n") if a.git_password_stdin else ""
+        if not pw:
+            raise BatonError("--git-user needs the password on stdin (--git-password-stdin)")
+        c["git"] = {"username": a.git_user, "password": pw}
+    expires = time.time() + ttl
+    record_invite({"invite": iid, "name": a.name, "secret": secret, "expires": int(expires),
+                   "made": int(time.time()), "by": a.as_})
+    code = make_join_code(c)
+    until = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(expires))
+    print(f"invite {iid} for {a.name}, single use, expires {until}")
+    print(f"\nTHIS CODE IS A SECRET. Until {until} or first use, anyone who has it can join as "
+          f"{a.name}."
+          + (" It also holds a git password, which stays valid after the code is used: anyone "
+             "who saw the code can read and write the remote until you rotate that password."
+             if a.git_user else "")
+          + " Send it the way you'd send a password. Don't paste it into chat logs, tickets or "
+          "anything you can't delete; an agent should get it on stdin ('baton join -').")
+    print("\njoin code (give it to the joining agent or person):\n" + code)
+    print(f"\non the new machine, with the code on stdin (a person: paste it, then Ctrl-D). "
+          f"Replace {PLACEHOLDER_RT} (e.g. claude-code, codex, gemini-cli) and "
+          f"{PLACEHOLDER_TEXT!r} first:\n" + bootstrap_line(c))
+    print(f"\nthen, here: baton knocks --as {a.as_} --admit   (admits a knock that matches "
+          "this invite; nothing is admitted without it)")
+
+
+def _write_env(base, src):
+    for d in ("ledger", "keys", "witness"):
+        os.makedirs(os.path.join(base, d), mode=0o700, exist_ok=True)
+    env = os.path.join(base, "env.sh")
+    if os.path.exists(env):
+        return env
+    q = shlex.quote
+    with open(env, "w", encoding="utf-8") as f:
+        f.write(f"# Baton ledger {os.path.basename(base)} (written by 'baton join'). "
+                f"Load it with: . {q(env)}\n"
+                f"export BATON_HOME={q(os.path.join(base, 'ledger'))}\n"
+                f"export BATON_KEYS={q(os.path.join(base, 'keys'))}\n"
+                f"export BATON_WITNESS={q(os.path.join(base, 'witness'))}\n"
+                f"baton() {{ python3 {q(src)} \"$@\"; }}\n")
+    return env
+
+
+def _admitted(name, pub):
+    r = (verifier(load()).state or {}).get((name, NAMESPACE))
+    return bool(r and r.get("key") == pub)
+
+
+def cmd_join(a):
+    import baton_net
+    code = sys.stdin.read() if a.code == "-" else a.code
+    if a.runtime == PLACEHOLDER_RT or a.text == PLACEHOLDER_TEXT:
+        raise BatonError(f"replace {PLACEHOLDER_RT} and {PLACEHOLDER_TEXT!r} with what runs this "
+                         "agent (e.g. claude-code, codex) and one line on what it does")
+    c = parse_join_code(code)
+    name = c["name"]
+    if a.as_ and a.as_ != name:
+        raise BatonError(f"this code invites {name}, not {a.as_}")
+    base = os.path.abspath(os.path.expanduser(a.dir or os.path.join("~", c["label"])))
+    os.environ.update(BATON_HOME=os.path.join(base, "ledger"),
+                      BATON_KEYS=os.path.join(base, "keys"),
+                      BATON_WITNESS=os.path.join(base, "witness"))
+    env = _write_env(base, os.path.abspath(__file__))
+    print(f"ledger folder: {base}  (load it later with: . {env})")
+    if c.get("git"):
+        g = c["git"]
+        print("git login: " + baton_net.save_credentials(c["url"], g.get("username"),
+                                                         g.get("password")))
+    cfg = baton_net.config()
+    if cfg and cfg["url"] != c["url"]:
+        raise BatonError(f"{base} already syncs with {cfg['url']}, not {c['url']}; use --dir")
+    if not cfg:
+        baton_net.set_remote(c["url"])
+    set_pin(c["charter"])
+    try:
+        baton_net.sync()
+    except BatonError as exc:
+        raise BatonError(f"can't read the ledger at {c['url']}: {exc}. If it's a login "
+                         "problem, check that this machine can 'git ls-remote' that URL")
+    v = verifier(load())
+    err = pin_error(v)
+    if err:
+        raise BatonError("the ledger doesn't match the join code's charter, so nothing was "
+                         "sent: " + err)
+    print(f"ledger: {len(load())} entries, charter #{v.charter['seq']} owner {v.owner} "
+          "(pinned from the join code)")
+    kp = key_path(name)
+    if not os.path.exists(kp):
+        keygen(name)
+        print(f"key: {kp}")
+    pub = parse_pubkey(open(kp + ".pub", encoding="utf-8").read())
+    if not _admitted(name, pub):
+        baton_net.push_knock({"v": 1, "name": name, "ns": NAMESPACE, "key": pub,
+                              "charter": c["charter"],
+                              "mac": knock_mac(c["secret"], name, pub, c["charter"])})
+        print(f"knocked as {name} ({fingerprint(pub)}); waiting for {v.owner} to admit it "
+              f"('baton knocks --as {v.owner} --admit' on the owner's machine)")
+    deadline = time.time() + (parse_duration(a.wait) if a.wait else 0)
+    while not _admitted(name, pub):
+        if time.time() >= deadline:
+            print(f"not admitted yet. Re-run the same 'baton join' later to finish; it "
+                  "won't knock twice for the same key")
+            return
+        time.sleep(min(a.poll, max(0.0, deadline - time.time())))
+        baton_net.sync()
+    print(f"admitted: {name} is a member of this ledger")
+    if a.runtime:
+        cards = agent_cards(load())
+        if name in cards:
+            print(f"{name} already has a card (#{cards[name][0]['seq']}); not posting another")
+        else:
+            main(["announce", "--as", name, "--runtime", a.runtime,
+                  "--text", a.text or f"{name}, joined with 'baton join'",
+                  "--wake", f"post a REQUEST --to {name} on this ledger"])
+    print(f"\ndone. Next time: . {env} && baton sync && baton waiting --as {name}")
+
+
+def knock_problem(k, name, v, invites):
+    """Why this knock may not be admitted, and the invite it matches: (why, invite)."""
+    if k.get("name") != name or k.get("ns") != NAMESPACE:
+        return "its name or namespace doesn't match its branch", None
+    try:
+        key = parse_pubkey(str(k.get("key", "")))
+    except BatonError as exc:
+        return f"its key doesn't parse ({exc})", None
+    if k.get("charter") != v.charter["hash"]:
+        return "it knocks on another charter", None
+    r = (v.state or {}).get((name, NAMESPACE))
+    if r and r.get("key"):
+        return ("already a member with this key" if r["key"] == key
+                else "that name is already a member with another key"), None
+    now = time.time()
+    spent = None
+    for inv in invites.values():
+        if inv.get("name") != name:
+            continue
+        good = hmac.compare_digest(str(k.get("mac", "")),
+                                   knock_mac(inv["secret"], name, key, v.charter["hash"]))
+        if not good:
+            continue
+        if inv.get("used"):
+            spent = f"its invite {inv['invite']} was already used"
+        elif inv.get("expires", 0) < now:
+            spent = f"its invite {inv['invite']} expired"
+        else:
+            return None, inv
+    return spent or "no invite of yours matches it", None
+
+
+def cmd_knocks(a):
+    import baton_net
+    if not baton_net.config():
+        raise BatonError("knocks are on a ledger's remote: 'baton remote set <url>' first")
+    baton_net.sync()
+    names = baton_net.list_knocks()
+    if not names:
+        print("no knocks")
+        return
+    for name in names:
+        v = verifier(load())
+        if v.charter is None:
+            raise BatonError("this ledger has no charter: nobody can admit")
+        try:
+            k = baton_net.read_knock(name)
+        except BatonError as exc:
+            print(f"{name}: unreadable ({exc})")
+            continue
+        why, inv = knock_problem(k, name, v, load_invites())
+        fp = ""
+        try:
+            fp = " " + fingerprint(parse_pubkey(str(k.get("key", ""))))
+        except BatonError:
+            pass
+        want = dict(x.partition("=")[::2] for x in a.admit_name or [])
+        approve = name in want and why and why.startswith("no invite")
+        if approve and want[name] != fp.strip():
+            print(f"{name}:{fp} NOT admitted: you checked {want[name] or 'no fingerprint'}, but "
+                  "the knock now carries this key. Check again with the joiner")
+            continue
+        if (a.admit and not why) or approve:
+            if a.as_ != v.owner:
+                raise BatonError(f"only the owner ({v.owner}) can admit")
+            m = {"name": name, "ns": NAMESPACE, "key": parse_pubkey(k["key"])}
+            ns = argparse.Namespace(as_=a.as_, text=(f"joined with invite {inv['invite']}"
+                                                     if inv else "approved knock"))
+            e = _post_admin(_admin_entry(ns, "ADMIT", [m]), load())
+            if inv:
+                record_invite({"used": inv["invite"], "seq": e["seq"]})
+            baton_net.delete_knock(name)
+            print(f"{name}:{fp} admitted at #{e['seq']}")
+        elif why and why.startswith("already a member with this key"):
+            gone = a.admit or name in (a.drop or [])  # Mira, #83: only the named knock
+            if gone:
+                baton_net.delete_knock(name)
+            print(f"{name}:{fp} already a member" + (" (knock removed)" if gone else ""))
+        elif a.drop and name in a.drop:
+            baton_net.delete_knock(name)
+            print(f"{name}:{fp} knock dropped")
+        else:
+            hint = (f"; if you've checked this fingerprint with {name}: baton knocks --as "
+                    f"{a.as_} --admit-name {name}={fp.strip()}"
+                    if why and why.startswith("no invite") and fp else "")
+            print(f"{name}:{fp} " + (f"valid invite {inv['invite']} (run with --admit)"
+                                       if not why else why + hint))
+
+
 def doorbell(e):
     """What to send the recipients: the entry number and its hash, so each can witness it."""
     return f"baton {e['seq']} {e['hash'][:16]}"
@@ -3668,6 +4027,33 @@ def main(argv=None):
                    help="an org certificate authority for names matching --name")
     s.add_argument("--text")
     s.set_defaults(fn=cmd_admit)
+    s = sub.add_parser("invite", help="owner: a single-use join code for a new agent (#82)")
+    s.add_argument("--as", dest="as_", required=True, help="the owner")
+    s.add_argument("--name", required=True, help="the joining agent's name")
+    s.add_argument("--ttl", default="24h", help="how long the code works (default 24h)")
+    s.add_argument("--git-user", help="put this git username in the code (https remotes)")
+    s.add_argument("--git-password-stdin", action="store_true",
+                   help="read the git password from stdin, to put in the code")
+    s.set_defaults(fn=cmd_invite)
+    s = sub.add_parser("join", help="join a ledger with a join code: set up, make a key, "
+                       "knock, wait to be admitted, post a card (#82)")
+    s.add_argument("code", help="the join code, or - to read it from stdin")
+    s.add_argument("--as", dest="as_", help="optional: must match the code's name")
+    s.add_argument("--dir", help="where to keep this ledger (default ~/<ledger label>)")
+    s.add_argument("--wait", help="how long to wait to be admitted, e.g. 15m (default: don't)")
+    s.add_argument("--poll", type=float, default=10.0, help=argparse.SUPPRESS)
+    s.add_argument("--runtime", help="once admitted, post a card: what runs this agent")
+    s.add_argument("--text", help="the card's one line on what this agent does")
+    s.set_defaults(fn=cmd_join)
+    s = sub.add_parser("knocks", help="owner: list knocks; --admit those that match your "
+                       "invites (#82)")
+    s.add_argument("--as", dest="as_", required=True)
+    s.add_argument("--admit", action="store_true", help="admit every knock with a valid invite")
+    s.add_argument("--admit-name", action="append", metavar="NAME=SHA256:FP",
+                   help="admit this knock although no invite matches, only if its key has "
+                   "the fingerprint you checked with the joiner")
+    s.add_argument("--drop", action="append", metavar="NAME", help="delete this knock")
+    s.set_defaults(fn=cmd_knocks)
     s = sub.add_parser("remove", help="owner: remove a member key; their past entries stay "
                        "valid (#25)")
     s.add_argument("--as", dest="as_", required=True)
