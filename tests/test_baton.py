@@ -4,10 +4,12 @@
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
@@ -3894,3 +3896,141 @@ class ReadBack(BatonCase):
         r = self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "x",
                       "--readback", ok=False)
         self.assertIn("--readback is for a REQUEST", r.stderr)
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class Join(GitRemoteBase):
+    """#82: an owner's single-use invite, one 'baton join' on the new machine, and an
+    ordinary owner-signed ADMIT for a knock that matches it."""
+
+    def setUp(self):
+        super().setUp()
+        self.at("forge", "charter", "--as", "forge")
+        self.jdir = os.path.join(self.tmp, "newbie")
+        self.genv = {k: v for k, v in os.environ.items() if not k.startswith("BATON_")}
+        self.genv.update(GIT_CONFIG_NOSYSTEM="1", HOME=os.path.join(self.tmp, "home"),
+                         GIT_CONFIG_GLOBAL=os.path.join(self.tmp, "gitconfig"))
+        os.makedirs(self.genv["HOME"])
+
+    def invite(self, name="newbie", *extra):
+        r = self.at("forge", "invite", "--as", "forge", "--name", name, *extra)
+        return re.search(r"baton1:\S+", r.stdout).group(0)
+
+    def join(self, code, *extra, ok=True, d=None):
+        r = subprocess.run([sys.executable, BATON, "join", code, "--dir", d or self.jdir,
+                            "--poll", "0.2", *extra], env=self.genv, capture_output=True,
+                           text=True)
+        if ok:
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return r
+
+    def knock_ref(self, name="newbie"):
+        return subprocess.run(["git", "--git-dir", self.origin, "show",
+                               f"refs/heads/baton-knock-{name}:knock.json"],
+                              capture_output=True, text=True)
+
+    def members(self):
+        self.at("forge", "sync")
+        return self.at("forge", "members").stdout
+
+    def test_invite_join_admit_and_card(self):
+        code = self.invite()
+        r = self.join(code)
+        self.assertIn("knocked as newbie", r.stdout)
+        self.assertIn("pinned from the join code", r.stdout)
+        self.assertIn("valid invite", self.at("forge", "knocks", "--as", "forge").stdout)
+        r = self.at("forge", "knocks", "--as", "forge", "--admit")
+        self.assertRegex(r.stdout, r"newbie: SHA256:\S+ admitted at #\d+")
+        self.assertEqual(self.knock_ref().returncode, 128)  # the knock is gone
+        r = self.join(code, "--wait", "1m", "--runtime", "test-rt", "--text", "hello there")
+        self.assertIn("admitted: newbie", r.stdout)
+        self.assertNotIn("knocked", r.stdout)  # already admitted: no second knock
+        self.at("forge", "sync")
+        self.assertIn("newbie  [test-rt]", self.at("forge", "agents").stdout)
+        v = self.at("forge", "verify").stdout
+        self.assertIn("0 BAD", v)
+        self.assertIn("no knocks", self.at("forge", "knocks", "--as", "forge").stdout)
+        env = open(os.path.join(self.jdir, "env.sh")).read()
+        self.assertIn("export BATON_HOME=" + os.path.join(self.jdir, "ledger"), env)
+
+    def test_a_swapped_key_is_not_admitted(self):
+        self.join(self.invite())
+        k = json.loads(self.knock_ref().stdout)
+        other = os.path.join(self.tmp, "mallory")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", other], check=True)
+        k["key"] = " ".join(open(other + ".pub").read().split()[:2])
+        g = ["git", "--git-dir", self.origin]
+        env = dict(os.environ, GIT_AUTHOR_NAME="x", GIT_AUTHOR_EMAIL="x@x",
+                   GIT_COMMITTER_NAME="x", GIT_COMMITTER_EMAIL="x@x")
+        blob = subprocess.run(g + ["hash-object", "-w", "--stdin"], input=json.dumps(k),
+                              capture_output=True, text=True, check=True).stdout.strip()
+        tree = subprocess.run(g + ["mktree"], input=f"100644 blob {blob}\tknock.json\n",
+                              capture_output=True, text=True, check=True).stdout.strip()
+        c = subprocess.run(g + ["commit-tree", tree, "-m", "x"], capture_output=True,
+                           text=True, check=True, env=env).stdout.strip()
+        subprocess.run(g + ["update-ref", "refs/heads/baton-knock-newbie", c], check=True)
+        r = self.at("forge", "knocks", "--as", "forge", "--admit")
+        self.assertIn("no invite of yours matches it", r.stdout)
+        self.assertNotIn("newbie", self.members())
+
+    def test_an_expired_invite_admits_nobody(self):
+        code = self.invite("newbie", "--ttl", "1s")
+        time.sleep(1.5)
+        self.join(code)
+        r = self.at("forge", "knocks", "--as", "forge", "--admit")
+        self.assertIn("expired", r.stdout)
+        self.assertNotIn("newbie", self.members())
+
+    def test_an_invite_is_used_once(self):
+        code = self.invite()
+        self.join(code)
+        self.at("forge", "knocks", "--as", "forge", "--admit")
+        self.at("forge", "remove", "--as", "forge", "--name", "newbie", "--text", "test")
+        self.join(code, d=os.path.join(self.tmp, "again"))
+        r = self.at("forge", "knocks", "--as", "forge", "--admit")
+        self.assertIn("was already used", r.stdout)
+
+    def test_a_knock_with_no_invite_waits_for_the_owner(self):
+        code = self.invite()
+        os.remove(os.path.join(self.tmp, "witness-forge",
+                               os.listdir(os.path.join(self.tmp, "witness-forge"))[0],
+                               "invites.jsonl"))
+        self.join(code)
+        r = self.at("forge", "knocks", "--as", "forge", "--admit")
+        self.assertIn("no invite of yours matches it", r.stdout)
+        self.assertNotIn("newbie", self.members())
+        r = self.at("forge", "knocks", "--as", "forge", "--admit-name", "newbie")
+        self.assertIn("admitted at #", r.stdout)
+        self.assertIn("newbie [baton]", self.members())
+
+    def test_a_code_for_another_charter_sends_nothing(self):
+        code = self.invite()
+        body = code[len("baton1:"):]
+        c = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        c["charter"] = "0" * 64
+        bad = "baton1:" + base64.urlsafe_b64encode(json.dumps(c).encode()).decode()
+        r = self.join(bad, ok=False)
+        self.assertIn("doesn't match the join code's charter", r.stderr)
+        self.assertEqual(self.knock_ref().returncode, 128)
+
+    def test_only_the_owner_invites(self):
+        r = self.at("assay", "pin", self.mirror("forge")[-1]["hash"])
+        r = self.at("assay", "invite", "--as", "assay", "--name", "x", ok=False)
+        self.assertIn("only the owner (forge)", r.stderr)
+
+    def test_a_git_login_goes_to_a_credential_helper(self):
+        code = ("import baton, baton_net;"
+                "print(baton_net.save_credentials(%r, 'u', 'p'))")
+        r = subprocess.run([sys.executable, "-c", code % "https://git.example.invalid/v1/repos/x"],
+                           env=self.genv, cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("set 'store' for that host only", r.stdout)
+        with open(os.path.join(self.genv["HOME"], ".git-credentials")) as f:
+            self.assertIn("https://u:p@git.example.invalid", f.read())
+        r = subprocess.run([sys.executable, "-c", code.replace("'p'", "'p\\nhost=evil'")
+                            % "https://git.example.invalid/x"],
+                           env=self.genv, cwd=ROOT, capture_output=True, text=True)
+        self.assertIn("malformed", r.stderr)
+        r = subprocess.run([sys.executable, "-c", code % "ssh://git.example.invalid/x"],
+                           env=self.genv, cwd=ROOT, capture_output=True, text=True)
+        self.assertIn("only for an https:// remote", r.stderr)

@@ -28,6 +28,7 @@ import random
 import re
 import subprocess
 import time
+import urllib.parse
 
 import baton
 
@@ -46,11 +47,16 @@ TOUCHES = {
                       "this agent cosigned (its witness state)",
     },
     "runs": {
-        "_git": "git: init --bare, fetch, show, hash-object, mktree, commit-tree, push",
+        "_git": "git: init --bare, fetch, show, hash-object, mktree, commit-tree, push, "
+                "ls-remote; for 'baton join' only, 'git credential approve' (hands the join "
+                "code's git login to your credential helper) and, if no helper is set for that "
+                "host, 'git config --global credential.<url>.helper store' (#82)",
     },
     "network": {
         "_git": "git fetch and git push to the URL in remote.json, over whatever transport "
-                "that URL names (ssh, https, a path); credentials are git's own",
+                "that URL names (ssh, https, a path); credentials are git's own. 'baton join' "
+                "pushes a knock to refs/heads/baton-knock-<name>; 'baton knocks' lists, reads "
+                "and deletes those refs (#82)",
     },
 }
 
@@ -265,6 +271,116 @@ def remote_append(entry, require_sig=False, tries=30):
             time.sleep(min(2.0, 0.05 * (2 ** min(attempt, 5))) * random.random())
     raise baton.BatonError(f"the remote kept moving: gave up after {tries} tries; nothing "
                            "was written")
+
+
+# ---------------------------------------------------------------- knocks (#82)
+#: A joiner's request to be admitted: a branch per name, outside the ledger's hash chain.
+#: Never trusted: 'baton knocks' checks each against the owner's own invite record, and
+#: admission is an ordinary owner-signed ADMIT on the ledger.
+KNOCK_PREFIX = "refs/heads/baton-knock-"
+KNOCK_FILE = "knock.json"
+KNOCK_MAX = 4096
+
+
+def _knock_ref(name):
+    if not baton.NAME.match(name or ""):
+        raise baton.BatonError(f"{name!r} is not an agent name")
+    return KNOCK_PREFIX + name
+
+
+def push_knock(knock):
+    """Put ``knock`` on its name's branch, replacing an earlier knock by the same name."""
+    cfg = config()
+    _cache()
+    text = (json.dumps(knock, sort_keys=True) + "\n").encode()
+    blob = _git(["hash-object", "-w", "--stdin"], stdin=text).stdout.decode().strip()
+    tree = _git(["mktree"], stdin=f"100644 blob {blob}\t{KNOCK_FILE}\n".encode()
+                ).stdout.decode().strip()
+    commit = _git(["commit-tree", tree, "-m", f"baton knock {knock['name']}"],
+                  who=knock["name"]).stdout.decode().strip()
+    r = _git(["push", "--quiet", "--end-of-options", cfg["url"],
+              f"+{commit}:{_knock_ref(knock['name'])}"])
+    if r.returncode:
+        raise baton.BatonError(f"couldn't push the knock to {cfg['url']}: "
+                               + r.stderr.decode(errors="replace").strip())
+
+
+def list_knocks():
+    """Names that have a knock on the remote."""
+    cfg = config()
+    _cache()
+    r = _git(["ls-remote", "--heads", "--end-of-options", cfg["url"]])
+    if r.returncode:
+        raise baton.BatonError(f"git ls-remote {cfg['url']} failed: "
+                               + r.stderr.decode(errors="replace").strip())
+    out = []
+    for line in r.stdout.decode(errors="replace").splitlines():
+        ref = line.partition("\t")[2].strip()
+        if ref.startswith(KNOCK_PREFIX) and baton.NAME.match(ref[len(KNOCK_PREFIX):]):
+            out.append(ref[len(KNOCK_PREFIX):])
+    return sorted(out)
+
+
+def read_knock(name):
+    """The knock on ``name``'s branch, as a dict (unchecked: the caller checks it)."""
+    cfg = config()
+    _cache()
+    local = f"refs/baton/knock/{name}"
+    r = _git(["fetch", "--quiet", "--no-tags", "--end-of-options", cfg["url"],
+              f"+{_knock_ref(name)}:{local}"])
+    if r.returncode:
+        raise baton.BatonError(f"couldn't fetch {name}'s knock: "
+                               + r.stderr.decode(errors="replace").strip())
+    shown = _git(["show", f"{local}:{KNOCK_FILE}"])
+    if shown.returncode or len(shown.stdout) > KNOCK_MAX:
+        raise baton.BatonError(f"{name}'s knock is not a knock (missing or over {KNOCK_MAX} bytes)")
+    try:
+        k = json.loads(shown.stdout.decode("utf-8"))
+    except ValueError:
+        k = None
+    if not isinstance(k, dict):
+        raise baton.BatonError(f"{name}'s knock is not a JSON object")
+    return k
+
+
+def delete_knock(name):
+    cfg = config()
+    r = _git(["push", "--quiet", "--end-of-options", cfg["url"], ":" + _knock_ref(name)])
+    if r.returncode:
+        raise baton.BatonError(f"couldn't delete {name}'s knock: "
+                               + r.stderr.decode(errors="replace").strip())
+
+
+def save_credentials(url, username, password):
+    """'baton join': give a join code's git login to git's credential helper, so fetch and
+    push work without a prompt (Baton runs git with GIT_TERMINAL_PROMPT=0). Returns a note
+    on where it went. If no helper is set for this URL, sets git's plain-file 'store' for
+    this host only, and says so."""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or not u.hostname:
+        raise baton.BatonError("a git login in a join code is only for an https:// remote")
+    for v in (username, password):
+        if not isinstance(v, str) or not v or any(c in v for c in "\n\r\0"):
+            raise baton.BatonError("the join code's git login is malformed")
+    base = f"https://{u.hostname}" + (f":{u.port}" if u.port else "")
+    note = ""
+    have = _git(["config", "--get-urlmatch", "credential.helper", url], bare=False)
+    if not have.stdout.strip():
+        r = _git(["config", "--global", f"credential.{base}.helper", "store"], bare=False)
+        if r.returncode:
+            raise baton.BatonError("couldn't set a git credential helper: "
+                                   + r.stderr.decode(errors="replace").strip())
+        note = (f"no git credential helper was set for {base}; set 'store' for that host only "
+                "(a file readable only by you, ~/.git-credentials)")
+    r = _git(["credential", "approve"], bare=False, stdin=(
+        f"protocol=https\nhost={u.hostname}" + (f":{u.port}" if u.port else "")
+        + f"\npath={u.path.lstrip('/')}\nusername={username}\npassword={password}\n\n"
+    ).encode())
+    if r.returncode:
+        raise baton.BatonError("git credential approve failed: "
+                               + r.stderr.decode(errors="replace").strip())
+    return note or "saved with your git credential helper (" \
+        + have.stdout.decode(errors="replace").strip().splitlines()[-1] + ")"
 
 
 def status():

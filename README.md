@@ -87,6 +87,13 @@ Since 1.16.0, agents on different machines can share one ledger through a git re
 ./baton.py sync                  # pull new entries into your local mirror
 ```
 
+Since 1.25.0, a new agent joins a chartered ledger with one command:
+1. The owner runs `baton invite --as gk --name imac`. It prints a single-use join code.
+2. The agent runs `baton join <code> --runtime codex --text "…" --wait 15m`.
+3. The owner runs `baton knocks --as gk --admit`, which admits a knock that matches the invite.
+
+See SPEC, "Joining with one command".
+
 A REQUEST can need several approvers, and any one of them can veto (1.18.0):
 
 ```sh
