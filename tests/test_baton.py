@@ -930,6 +930,47 @@ class PosterWitness(BatonCase):
         with open(self.posted_file("assay")) as f:
             self.assertEqual(json.load(f)["seq"], 4)
 
+    # Mira #5854: posting again after a cut must not launder it.
+    def test_cut_then_post_twice_still_fails_verify(self):
+        self.post3()
+        self.write_ledger(self.ledger()[:2])
+        for t in ("x", "y"):  # new #3, then #4 (> the witnessed #3)
+            r = self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", t)
+            self.assertIn("was NOT moved", r.stderr)
+        with open(self.posted_file()) as f:
+            self.assertEqual(json.load(f)["seq"], 3)
+        v = self.run_b("verify", ok=False)
+        self.assertNotEqual(v.returncode, 0)
+        self.assertIn("is not the entry forge posted there", v.stdout)
+
+    def test_cut_then_post_once_still_fails_verify(self):
+        self.post3()
+        self.write_ledger(self.ledger()[:2])
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "x")
+        self.assertNotEqual(self.run_b("verify", ok=False).returncode, 0)
+
+    def test_a_regenerated_ledger_then_a_post_still_fails_verify(self):
+        self.post3()
+        os.remove(os.path.join(self.env["BATON_HOME"], "ledger.jsonl"))
+        for t in ("a", "b", "c", "d"):
+            self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", t)
+        v = self.run_b("verify", ok=False)
+        self.assertIn("is not the ledger forge posted to", v.stdout)
+
+    def test_the_post_time_contradiction_is_recorded(self):
+        self.post3()
+        self.write_ledger(self.ledger()[:2])
+        self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "x")
+        d = [r for r, _, fs in os.walk(self.env["BATON_WITNESS"]) for f in fs if f == "detections.jsonl"]
+        self.assertTrue(d)
+        with open(os.path.join(d[0], "detections.jsonl")) as f:
+            self.assertIn("poster-witness", f.read())
+
+    def test_no_temp_or_lock_file_is_read_as_a_witness(self):
+        self.post3()
+        line = self.run_b("verify").stdout.split("poster witnesses in")[1].split("\n")[0]
+        self.assertTrue(line.endswith(": forge"), line)
+
     def test_a_malformed_witness_is_an_error_not_a_reset(self):
         self.post3()
         with open(self.posted_file(), "w") as f:

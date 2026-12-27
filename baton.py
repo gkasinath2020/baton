@@ -120,7 +120,10 @@ TOUCHES = {
         "set_cursor": "$BATON_HOME/cursors/<agent>.json (atomic replace)",
         "set_bell": "$BATON_WITNESS/<ledger id>/<agent>.json, default ~/.baton/witness",
         "set_posted": "$BATON_WITNESS/<ledger id>/<agent>.posted: the poster's own newest "
-                      "entry (seq, hash, genesis), after each append (#3 S3, atomic replace)",
+                      "entry (seq, hash, genesis), after each append (#3 S3, atomic replace "
+                      "through a unique temp file)",
+        "witness_own_post": "$BATON_WITNESS/<ledger id>/<agent>.posted.lock (created for "
+                            "flock; one per agent)",
         "record_detection": "$BATON_WITNESS/<ledger id>/detections.jsonl (append only)",
         "sign": "a temporary file holding the entry hash, in a private temp directory",
         "check_sig": "a temporary file holding the signature, in a private temp directory",
@@ -2363,30 +2366,51 @@ def get_posted(who, path=None):
 
 
 def set_posted(who, seq, h, g):
+    """Atomic replace through a uniquely named temp file (Mira #5854: two writers for one
+    agent must not share a .tmp). Callers hold ``posted_lock(who)``."""
     path = posted_path(who)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump({"seq": seq, "hash": h, "genesis": g, "ledger": os.path.realpath(home())},
-                  f)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{who}.posted.", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump({"seq": seq, "hash": h, "genesis": g,
+                       "ledger": os.path.realpath(home())}, f)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 def witness_own_post(entry):
     """After an append: record it as its poster's newest entry, never lowering the witness.
+
+    Mira #5854: the old witness is checked against the ledger BEFORE it is replaced. If the
+    ledger contradicts it (the witnessed entry was cut or replaced), that is recorded as a
+    detection and the old witness is KEPT, so posting again can't launder the cut; verify
+    keeps failing until a human looks. One lock per agent's witness serialises writers.
     The entry is already in the ledger, so a failure here warns and doesn't undo the post."""
     who, seq, h = entry.get("from"), entry.get("seq"), entry.get("hash")
     if not (isinstance(who, str) and NAME.match(who) and isinstance(seq, int) and h):
         return entry
     try:
-        if seq == 1:
-            g = h[:16]
-        else:
-            with open(ledger_path(), encoding="utf-8") as f:
-                g = json.loads(f.readline())["hash"][:16]
-        old = get_posted(who)
-        if old is None or old[2] != g or seq > old[0]:
-            set_posted(who, seq, h, g)
+        path = posted_path(who)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                old = get_posted(who)  # read before the ledger, as verify does
+                entries = load()
+                err = posted_error(who, entries, old)
+                if err:
+                    record_detection("poster-witness", who, old[0], old[1], err, entries)
+                    print(f"baton: warning: posted #{seq}, but {err}. {who}'s poster witness "
+                          f"still names #{old[0]} and was NOT moved; 'baton verify' fails "
+                          "until someone looks", file=sys.stderr)
+                elif old is None or seq > old[0]:
+                    set_posted(who, seq, h, genesis_id(entries))
+            finally:
+                fcntl.flock(lk, fcntl.LOCK_UN)
     except Exception as exc:  # the post stands; say what wasn't witnessed
         print(f"baton: warning: posted #{seq}, but couldn't record it in {who}'s poster "
               f"witness ({exc}); a later cut of it can't be caught from here",

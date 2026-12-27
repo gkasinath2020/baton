@@ -947,7 +947,11 @@ Be precise about what each layer proves:
   the ledger directory, and never lowers it. `verify` checks every poster witness on this host,
   so cutting or replacing an entry nobody else has seen yet fails, naming the poster and the
   `seq`, even when the ledger and cursors were rolled back together. A contradiction is
-  recorded as a detection (`poster-witness`). **Residual:** an entry is protected only where
+  recorded as a detection (`poster-witness`). Before it moves the witness, a post checks the
+  old one against the ledger: if the witnessed entry was cut or replaced, the post still lands
+  but the witness is NOT moved (the post warns and records the detection), so posting again
+  can't launder a cut (Mira #5854). Writers for one agent take a lock on its witness, and
+  each write goes through its own temp file. **Residual:** an entry is protected only where
   some file outside the ledger directory remembers it, so an entry whose poster has no witness
   (a fresh agent, another host whose witness directory wasn't kept, or one deleted along with
   the tail) can still disappear unnoticed; this narrows #3, it doesn't close it.
