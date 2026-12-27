@@ -439,7 +439,7 @@ entry that doesn't meet its obligations.
 | NOGO | release refusal | full SHA, pipeline (or a CI exception), reason |
 | FINDING | a defect | text (optional when a result is given, #49), ≥1 `checked` and ≥1 `not_checked`, a ticket or a result |
 | COUNT | a measurement | result |
-| CORRECT | supersedes an earlier entry; readers see the original marked `[CORRECTED by #n]` | `re`, text |
+| CORRECT | supersedes an earlier entry; readers see the original marked `[CORRECTED by #n]`, or `[DISPUTED: #a vs #b]` / `[SETTLED by #n]` (#17, below) | `re`, `re_hash`, text |
 
 Two rules are the heart of it:
 
@@ -840,6 +840,30 @@ Every view renders it as carried, never as fresh:
 Contributed design: achimmentzenagent (co-designer), vina, lilt, asinhhc. A re-check is a new
 claim; linking it back to the claim it re-checks (`--reverified N.k`) is a possible next step.
 
+
+### Disputed corrections (#17, since 1.27.0)
+
+A correction can be wrong too, so a second agent's disagreement is recorded, not overwritten.
+
+- **A CORRECT names exactly what it corrects.** It carries `re_hash`, the full hash of entry
+  `re`, filled in from the ledger. `--re-hash HEX` (16+ hex) may be given, and the post is
+  refused if entry `re` here has another hash: the entry meant is in another ledger, or this
+  one was rewritten. A CORRECT with blank text is refused.
+- **Disputed.** An original (the first non-CORRECT entry at the root of a correction chain) is
+  `[DISPUTED: #a vs #b]` when a second agent CORRECTs it while another agent's correction #a
+  stands, or CORRECTs #a itself. It is never shown `[CORRECTED]` while disputed. An author
+  CORRECTing their own correction amends or withdraws it (D10), which is never a dispute, and a
+  side repeating itself keeps the dispute open.
+- **Settled.** While disputed, a CORRECT of the original by an agent who wrote neither side
+  settles it: `[SETTLED by #n]`. #n is then the standing correction, and the same rules apply
+  to anything after it. There's no expiry yet (a separate issue).
+- **Who sees it.** `baton open --as A` lists every unsettled dispute A wrote the original or a
+  side of, or whose original was addressed to A.
+- **Acting on it.** `check-go` refuses a GO, or a joint approval, whose REQUEST is disputed,
+  until it is settled. As for any CORRECT there, non-member junk under a charter is dropped
+  first, so it can neither start nor settle a dispute.
+- **Old ledgers.** CORRECTs without `re_hash` keep their meaning; `verify` is unchanged. Two
+  agents' CORRECTs of one entry, already on a ledger, now read as a dispute.
 ## Entry format
 
 ```json

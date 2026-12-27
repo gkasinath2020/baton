@@ -38,7 +38,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.26.0"
+__version__ = "1.27.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -1048,6 +1048,17 @@ def validate(e, entries):
         raise BatonError(f"{act} must reply to an entry (--re SEQ)")
     if e.get("re") and not any(x["seq"] == e["re"] for x in entries):
         raise BatonError(f"--re {e['re']} does not exist")
+    if act == "CORRECT":  # #17: a correction names exactly the entry it corrects
+        target = next(x for x in entries if x["seq"] == e["re"])
+        given = e.get("re_hash")
+        if given is not None and (not isinstance(given, str) or len(given) < 16
+                                  or not target.get("hash", "").startswith(given)):
+            raise BatonError(f"--re-hash {str(given)[:16]} is not #{e['re']} of this ledger "
+                             f"(its hash is {target.get('hash', '')[:16]}): the entry you mean "
+                             "is in another ledger, or this one was rewritten")
+        e["re_hash"] = target["hash"]
+        if not str(e.get("text") or "").strip():
+            raise BatonError("CORRECT needs --text that says what was wrong")
     # #49: a FINDING whose --result already says it all needs no --text.
     if needs_text and not e.get("text") and not (act == "FINDING" and ev_result(e)):
         raise BatonError(f"{act} needs --text" + (" (or --result)" if act == "FINDING" else ""))
@@ -1338,8 +1349,64 @@ def addressed_to(e, who):
     return "*" in e["to"] or who in e["to"]
 
 
+class Superseded(dict):
+    """``{corrected seq: seq of its latest CORRECT}``, plus ``.states``: each corrected
+    original's correction state (#17), from ``correction_states``."""
+    states = {}
+
+
 def superseded(entries):
-    return {e["re"]: e["seq"] for e in entries if e["act"] == "CORRECT"}
+    sup = Superseded((e["re"], e["seq"]) for e in entries if e["act"] == "CORRECT")
+    sup.states = correction_states(entries)
+    return sup
+
+
+def correction_states(entries):
+    """#17: ``{original seq: state}`` for every entry that has been CORRECTed, where an
+    original is the first non-CORRECT entry at the root of a correction chain.
+
+    - ``("corrected", c)``: one standing correction; the same author re-correcting the
+      original amends it (c moves to the newer one).
+    - ``("disputed", a, b)``: a second agent CORRECTed the original while a's correction
+      stood, or CORRECTed a's correction itself. An author CORRECTing their OWN correction
+      is a withdrawal or amendment (D10), never a dispute.
+    - ``("settled", n)``: while disputed, a CORRECT of the original by an agent who wrote
+      neither side. After that, n is the standing correction and the same rules apply.
+    Only the record's shape is judged here; who may act on what (members, signatures)
+    stays with each consumer, e.g. check-go drops non-member junk first."""
+    by = {e["seq"]: e for e in entries}
+    states = {}
+    for c in entries:
+        if c["act"] != "CORRECT" or c.get("re") not in by:
+            continue
+        t = by[c["re"]]
+        root = t
+        while root["act"] == "CORRECT" and root.get("re") in by:
+            root = by[root["re"]]
+        r, st = root["seq"], states.get(root["seq"])
+        if root["act"] == "CORRECT":
+            continue  # a chain of CORRECTs with no original: nothing to show it on
+        if t["act"] == "CORRECT":  # a correction of a correction
+            if c["from"] != t["from"] and (st is None or st[0] != "disputed"):
+                states[r] = ("disputed", t["seq"], c["seq"])
+            continue
+        if st is None:
+            states[r] = ("corrected", c["seq"])
+        elif st[0] in ("corrected", "settled"):
+            states[r] = ((st[0], c["seq"]) if by[st[1]]["from"] == c["from"]
+                         else ("disputed", st[1], c["seq"]))
+        elif c["from"] not in (by[st[1]]["from"], by[st[2]]["from"]):
+            states[r] = ("settled", c["seq"])
+    return states
+
+
+def correction_tag(seq, sup):
+    st = getattr(sup, "states", {}).get(seq)
+    if st and st[0] == "disputed":
+        return f"  [DISPUTED: #{st[1]} vs #{st[2]}]"
+    if st and st[0] == "settled":
+        return f"  [SETTLED by #{st[1]}]"
+    return f"  [CORRECTED by #{sup[seq]}]" if seq in sup else ""
 
 
 # ---------------------------------------------------------------- carried claims (#23)
@@ -1553,8 +1620,7 @@ def render(e, sup=None, brief=False, entries=None):
         head += f"  [via {e['via']}]"
     if not e.get("sig"):
         head += "  [unsigned]"
-    if e["seq"] in sup:
-        head += f"  [CORRECTED by #{sup[e['seq']]}]"
+    head += correction_tag(e["seq"], sup)
     if brief and e["act"] not in FULL_IN_BRIEF:
         if ev.get("not_checked"):
             head += "  [has not-checked]"
@@ -2795,6 +2861,8 @@ def cmd_post(a):
     }
     if a.re:
         e["re"] = a.re
+    if getattr(a, "re_hash", None):
+        e["re_hash"] = a.re_hash.strip().lower()
     if a.severity:
         e["severity"] = a.severity.strip().upper()
     if a.principal or a.principal_said:
@@ -3623,8 +3691,27 @@ def cmd_open(a):
     reqs = [e for e in open_requests(a.as_, entries) if e["seq"] >= a.since]
     for e in reqs:
         print(render(e, sup, entries=entries) + "\n  " + request_status(e, entries) + "\n")
-    if not reqs and not escs and not todo:  # Hallmark, #66
+    disp = open_disputes(a.as_, entries, sup)
+    for e, st in disp:  # #17
+        print(render(e, sup, brief=True, entries=entries) + f"\n  [unsettled: #{st[1]} vs "
+              f"#{st[2]}. Settle it with CORRECT --re {e['seq']} from an agent who wrote "
+              "neither side]\n")
+    if not reqs and not escs and not todo and not disp:  # Hallmark, #66
         print(f"(no open requests for {a.as_})")
+
+
+def open_disputes(who, entries, sup):
+    """#17: unsettled disputes ``who`` is part of: it wrote the original or a side, or the
+    original was addressed to it."""
+    by = {e["seq"]: e for e in entries}
+    out = []
+    for r, st in sorted(sup.states.items()):
+        if st[0] != "disputed":
+            continue
+        e = by[r]
+        if who in (e["from"], by[st[1]]["from"], by[st[2]]["from"]) or addressed_to(e, who):
+            out.append((e, st))
+    return out
 
 
 def cmd_waiting(a):
@@ -3883,9 +3970,12 @@ def _check_go(seq, sha, entries, signer=None, remote_head=None):
     # Assay, #65 audit: any member's CORRECT still fails a GO closed (safe for a merge gate),
     # but a non-member's junk CORRECT can't knock out a valid GO
     junk = junk_seqs(entries)
-    sup = {r: c for r, c in superseded([x for x in entries if x["seq"] not in junk]).items()}
+    sup = superseded([x for x in entries if x["seq"] not in junk])
     if seq in sup:
         return f"#{seq} was CORRECTed by #{sup[seq]}"
+    why = disputed_problem(e.get("re"), sup)
+    if why:
+        return f"#{seq} answers {why}"
     for k in range(1, len(e.get("evidence", {}).get("checked", [])) + 1):
         w = withdrawn((seq, k), entries)
         if w:  # Assay #2337: an abandon must not quietly pull the ground from under a GO
@@ -4069,8 +4159,21 @@ def cmd_checkpoint(a):
         sys.exit(1)
 
 
+def disputed_problem(target, sup):
+    """#17: why an approval answering ``target`` can't be acted on, or None."""
+    st = getattr(sup, "states", {}).get(target)
+    if st and st[0] == "disputed":
+        return (f"#{target}, which is DISPUTED (#{st[1]} vs #{st[2]}): settle it first with a "
+                "CORRECT from an agent who wrote neither side")
+    return None
+
+
 def cmd_check_joint(a, entries):
     why, good = check_joint(a.request, a.sha, entries, remote_head=a.remote_head)
+    if not why:
+        junk = junk_seqs(entries)
+        why = disputed_problem(a.request, superseded([x for x in entries if x["seq"] not in junk]))
+        why = f"REQUEST {why}" if why else None
     if not why and a.cosigned:
         why = cosign_problem(max(g["seq"] for g in good), entries, a.cosigned)
     if why:
@@ -4217,6 +4320,9 @@ def main(argv=None):
     s.add_argument("--to", required=True, help="comma list of agents, or *")
     s.add_argument("--act", required=True, help=", ".join(ACTS))
     s.add_argument("--re", type=int)
+    s.add_argument("--re-hash", metavar="HEX",
+                   help="CORRECT: the corrected entry's hash (16+ hex); refused if #RE here "
+                        "has another hash. Filled in from the ledger when left out (#17)")
     s.add_argument("--needs", type=int, metavar="N",
                    help="REQUEST: a joint approval needing N GOs from --approvers (#28)")
     s.add_argument("--approvers", metavar="A,B,C", help="who may approve a --needs REQUEST")

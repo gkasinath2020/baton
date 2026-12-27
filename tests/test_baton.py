@@ -978,6 +978,145 @@ class PosterWitness(BatonCase):
         v = self.run_b("verify", ok=False)
         self.assertIn("poster witness for forge is malformed", v.stdout)
 
+class DisputedCorrections(BatonCase):
+    """#17 (Assay #5817): a correction can be wrong too. Two agents' CORRECTs of one entry,
+    or a CORRECT of another agent's CORRECT, leave the original DISPUTED, never CORRECTED."""
+    GO_SCOPE = ("--checked", "x", "--not-checked", "y")
+
+    def base(self):
+        self.post("--as", "forge", "--to", "assay", "--act", "REQUEST", "--text", "GO?",
+                  "--sha", SHA)                                                   # 1
+
+    def correct(self, who, re, text="no", *extra, ok=True):
+        return self.post("--as", who, "--to", "*", "--act", "CORRECT", "--re", str(re),
+                         "--text", text, *extra, ok=ok)
+
+    def show(self, seq):
+        return self.run_b("show", str(seq)).stdout
+
+    # (a) the target's hash is carried; mismatch and blank text are refused
+    def test_correct_carries_the_targets_hash(self):
+        self.base()
+        self.correct("assay", 1)
+        e = self.ledger()
+        self.assertEqual(e[1]["re_hash"], e[0]["hash"])
+
+    def test_a_hash_from_another_ledger_is_refused(self):
+        self.base()
+        r = self.correct("assay", 1, "no", "--re-hash", "0" * 16, ok=False)
+        self.assertIn("is not #1 of this ledger", r.stderr)
+        self.correct("assay", 1, "no", "--re-hash", self.ledger()[0]["hash"][:16])
+        self.assertEqual(len(self.ledger()), 2)
+
+    def test_blank_text_is_refused(self):
+        self.base()
+        r = self.correct("assay", 1, "   ", ok=False)
+        self.assertIn("CORRECT needs --text", r.stderr)
+        self.assertEqual(len(self.ledger()), 1)
+
+    # (b) disputes
+    def test_one_correction_still_reads_corrected(self):
+        self.base()
+        self.correct("assay", 1)
+        self.assertIn("[CORRECTED by #2]", self.show(1))
+
+    def test_two_agents_correcting_one_entry_is_a_dispute(self):
+        self.base()
+        self.correct("assay", 1)
+        self.correct("hallmark", 1)
+        out = self.show(1)
+        self.assertIn("[DISPUTED: #2 vs #3]", out)
+        self.assertNotIn("CORRECTED", out)
+
+    def test_correcting_another_agents_correction_is_a_dispute(self):
+        self.base()
+        self.correct("assay", 1)
+        self.correct("forge", 2, "your correction is wrong")
+        self.assertIn("[DISPUTED: #2 vs #3]", self.show(1))
+
+    def test_an_author_amending_their_own_correction_is_not_a_dispute(self):
+        self.base()
+        self.correct("assay", 1)
+        self.correct("assay", 1, "better wording")
+        self.correct("assay", 3, "withdrawn")
+        out = self.show(1)
+        self.assertIn("[CORRECTED by #3]", out)
+        self.assertNotIn("DISPUTED", out)
+
+    # (c) open lists unsettled disputes
+    def test_open_lists_an_unsettled_dispute_to_those_in_it(self):
+        self.base()
+        self.correct("assay", 1)
+        self.correct("hallmark", 1)
+        self.assertIn("unsettled: #2 vs #3", self.run_b("open", "--as", "forge").stdout)
+        self.assertIn("unsettled: #2 vs #3", self.run_b("open", "--as", "hallmark").stdout)
+        self.assertNotIn("unsettled", self.run_b("open", "--as", "mira").stdout)
+
+    # (d) a third agent settles it
+    def test_an_agent_on_neither_side_settles_it(self):
+        self.base()
+        self.correct("assay", 1)
+        self.correct("hallmark", 1)
+        self.correct("assay", 1, "still mine")       # a side repeating keeps it disputed
+        self.assertIn("[DISPUTED: #2 vs #3]", self.show(1))
+        self.correct("mira", 1, "assay is right")
+        self.assertIn("[SETTLED by #5]", self.show(1))
+        self.assertNotIn("unsettled", self.run_b("open", "--as", "forge").stdout)
+
+    # (e) check-go refuses a GO whose target is disputed
+    def test_check_go_fails_while_the_request_is_disputed(self):
+        for who in ("assay", "hallmark", "mira"):  # only members' CORRECTs count here
+            self.run_b("keygen", "--as", who)
+        self.base()
+        self.post("--as", "assay", "--to", "forge", "--act", "GO", "--re", "1", "--sha", SHA,
+                  "--pipeline", "1", *self.GO_SCOPE)                              # 2
+        self.assertEqual(self.run_b("check-go", "2", "--sha", SHA).returncode, 0)
+        self.correct("hallmark", 1, "wrong scope")                                # 3
+        self.correct("mira", 1, "scope is fine")                                  # 4
+        r = self.run_b("check-go", "2", "--sha", SHA, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("DISPUTED (#3 vs #4)", r.stdout)
+        self.correct("assay", 1, "settling: scope is fine")                       # 5
+        self.assertEqual(self.run_b("check-go", "2", "--sha", SHA).returncode, 0)
+
+    def test_a_non_members_correct_cant_dispute_a_go_away(self):
+        # Assay #65: under a charter, junk from a name that was never a member can't knock
+        # out a valid GO, so it can't make a dispute either.
+        sys.path.insert(0, ROOT)
+        import baton as b
+        for who in ("gk", "forge", "assay", "hallmark"):
+            self.run_b("keygen", "--as", who)
+        self.run_b("charter", "--as", "gk")                                       # 1
+        self.post("--as", "forge", "--to", "assay", "--act", "REQUEST", "--text", "GO?",
+                  "--sha", SHA)                                                   # 2
+        self.post("--as", "assay", "--to", "forge", "--act", "GO", "--re", "2", "--sha", SHA,
+                  "--pipeline", "1", *self.GO_SCOPE)                              # 3
+        self.correct("hallmark", 2, "wrong scope")                                # 4
+        es = self.ledger()  # a writer with file access appends a stranger's CORRECT
+        e = {"v": 1, "ts": "2026-12-26T00:00:00Z", "from": "stranger", "to": ["*"],
+             "act": "CORRECT", "re": 2, "re_hash": es[1]["hash"], "text": "junk",
+             "seq": len(es) + 1, "prev": es[-1]["hash"]}
+        e["hash"] = b.entry_hash(e)
+        self.write_ledger(es + [e])
+        self.assertEqual(self.run_b("check-go", "3", "--sha", SHA).returncode, 0)
+
+    # (f) existing ledgers keep their meaning
+    def test_an_old_correct_without_re_hash_still_verifies_and_reads_corrected(self):
+        self.base()
+        self.correct("assay", 1)
+        e = self.ledger()
+        e[1].pop("re_hash")
+        sys.path.insert(0, ROOT)
+        import baton as b
+        e[1]["hash"] = b.entry_hash({k: v for k, v in e[1].items() if k != "hash"})
+        self.write_ledger(e)
+        for r, _, fs in os.walk(self.env["BATON_WITNESS"]):
+            for f in fs:
+                if f.endswith(".posted"):
+                    os.remove(os.path.join(r, f))
+        self.assertIn("chain: intact", self.run_b("verify").stdout)
+        self.assertIn("[CORRECTED by #2]", self.show(1))
+
 
 class DoorbellWitness(BatonCase):
     """#3 S2: a doorbell carries the head; the recipient keeps it outside the ledger dir.
