@@ -942,6 +942,15 @@ Be precise about what each layer proves:
   last witness is the doorbell text itself, sitting in each recipient's own transcript, and
   `baton bell` checks it by hand. Signed doorbells, and publishing the head outside the log at
   intervals, wait on per-agent OS users (#2).
+- **The poster witnesses its own entries (#3 S3, since 1.26.0).** Every append records the poster's newest
+  entry (`seq`, full hash, genesis) in `$BATON_WITNESS/<ledger id>/<agent>.posted`, outside
+  the ledger directory, and never lowers it. `verify` checks every poster witness on this host,
+  so cutting or replacing an entry nobody else has seen yet fails, naming the poster and the
+  `seq`, even when the ledger and cursors were rolled back together. A contradiction is
+  recorded as a detection (`poster-witness`). **Residual:** an entry is protected only where
+  some file outside the ledger directory remembers it, so an entry whose poster has no witness
+  (a fresh agent, another host whose witness directory wasn't kept, or one deleted along with
+  the tail) can still disappear unnoticed; this narrows #3, it doesn't close it.
 
 Not yet: public witnesses for checkpoints, retention policy, and standing requests ("counts every hour" as a scheduled REQUEST).
 

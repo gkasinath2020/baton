@@ -38,7 +38,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.25.0"
+__version__ = "1.26.0"
 
 VERSION = 1
 GENESIS = "0" * 64
@@ -119,6 +119,8 @@ TOUCHES = {
                   "or ~/.baton/keys) and one line appended to $BATON_HOME/allowed_signers",
         "set_cursor": "$BATON_HOME/cursors/<agent>.json (atomic replace)",
         "set_bell": "$BATON_WITNESS/<ledger id>/<agent>.json, default ~/.baton/witness",
+        "set_posted": "$BATON_WITNESS/<ledger id>/<agent>.posted: the poster's own newest "
+                      "entry (seq, hash, genesis), after each append (#3 S3, atomic replace)",
         "record_detection": "$BATON_WITNESS/<ledger id>/detections.jsonl (append only)",
         "sign": "a temporary file holding the entry hash, in a private temp directory",
         "check_sig": "a temporary file holding the signature, in a private temp directory",
@@ -903,7 +905,7 @@ def append(entry, require_sig=False):
     sequencer configured, the append is a compare-and-swap there (baton_net)."""
     if os.path.exists(remote_path()):
         import baton_net
-        return baton_net.remote_append(entry, require_sig)
+        return witness_own_post(baton_net.remote_append(entry, require_sig))
     os.makedirs(home(), exist_ok=True)
     with open(ledger_path(), "a+", encoding="utf-8") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
@@ -920,6 +922,7 @@ def append(entry, require_sig=False):
             os.fsync(f.fileno())
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
+    witness_own_post(entry)
     return entry
 
 
@@ -2279,7 +2282,7 @@ def bell_path(who):
     return os.path.join(witness_dir(), ledger_id(), f"{who}.json")
 
 
-def get_bell(who, path=None):
+def get_bell(who, path=None, kind="doorbell witness"):
     """The highest ``(seq, hash prefix)`` a doorbell told ``who``, or None (#3 S2)."""
     path = path or bell_path(who)
     if not os.path.exists(path):
@@ -2292,7 +2295,7 @@ def get_bell(who, path=None):
                 or not isinstance(h, str) or not BELL_HASH.match(h) or not isinstance(g, str):
             raise ValueError(f"seq={seq!r} hash={h!r} genesis={g!r}")
     except Exception as exc:
-        raise BatonError(f"doorbell witness for {who} is malformed ({path}: {exc}); not "
+        raise BatonError(f"{kind} for {who} is malformed ({path}: {exc}); not "
                          "treating it as empty. Inspect it before deleting it.") from exc
     return seq, h, g
 
@@ -2338,6 +2341,86 @@ def bell_witnesses():
                 out[name[:-5]] = get_bell(name[:-5], os.path.join(d, name))
             except BatonError as exc:
                 out[name[:-5]] = str(exc)
+    return out
+
+
+# ---------------------------------------------------------------- poster witness (#3 S3)
+# Cursors (S1) and doorbells (S2) witness entries someone READ or was rung about. What is
+# left is an entry nobody else has seen yet: only its poster knows it exists. So each append
+# also records the poster's own newest (seq, hash) beside the doorbell witnesses, OUTSIDE the
+# ledger directory. A cut of that entry, even with the ledger and cursors rolled back
+# together, then fails verify. Residual (SPEC, Trust model): an agent with no witness file
+# (fresh, or on another host whose witness directory was not kept) proves nothing.
+
+
+def posted_path(who):
+    return os.path.join(witness_dir(), ledger_id(), f"{who}.posted")
+
+
+def get_posted(who, path=None):
+    """``who``'s own newest ``(seq, hash, genesis)`` as recorded at append, or None."""
+    return get_bell(who, path or posted_path(who), kind="poster witness")
+
+
+def set_posted(who, seq, h, g):
+    path = posted_path(who)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"seq": seq, "hash": h, "genesis": g, "ledger": os.path.realpath(home())},
+                  f)
+    os.replace(tmp, path)
+
+
+def witness_own_post(entry):
+    """After an append: record it as its poster's newest entry, never lowering the witness.
+    The entry is already in the ledger, so a failure here warns and doesn't undo the post."""
+    who, seq, h = entry.get("from"), entry.get("seq"), entry.get("hash")
+    if not (isinstance(who, str) and NAME.match(who) and isinstance(seq, int) and h):
+        return entry
+    try:
+        if seq == 1:
+            g = h[:16]
+        else:
+            with open(ledger_path(), encoding="utf-8") as f:
+                g = json.loads(f.readline())["hash"][:16]
+        old = get_posted(who)
+        if old is None or old[2] != g or seq > old[0]:
+            set_posted(who, seq, h, g)
+    except Exception as exc:  # the post stands; say what wasn't witnessed
+        print(f"baton: warning: posted #{seq}, but couldn't record it in {who}'s poster "
+              f"witness ({exc}); a later cut of it can't be caught from here",
+              file=sys.stderr)
+    return entry
+
+
+def posted_error(who, entries, w):
+    """Why ``entries`` contradict what ``who`` itself posted, or None."""
+    if w is None:
+        return None
+    seq, h, g = w
+    if g != genesis_id(entries):
+        return (f"{where(entries)} is not the ledger {who} posted to (genesis {g}): it was "
+                "regenerated, or this is the wrong BATON_HOME")
+    if seq > len(entries):
+        return (f"{who} posted #{seq} but {where(entries)} ends at #{len(entries)}: the tail "
+                "was truncated after it was posted, or this is the wrong BATON_HOME")
+    if entries[seq - 1].get("hash", "") != h:
+        return (f"entry #{seq} of {where(entries)} is not the entry {who} posted there: the "
+                "tail was rewritten after it was posted")
+    return None
+
+
+def posted_witnesses():
+    """Every poster's own-post witness for this ledger, read now (for verify)."""
+    d = os.path.join(witness_dir(), ledger_id())
+    out = {}
+    for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if name.endswith(".posted"):
+            try:
+                out[name[:-7]] = get_posted(name[:-7], os.path.join(d, name))
+            except BatonError as exc:
+                out[name[:-7]] = str(exc)
     return out
 
 
@@ -3627,6 +3710,7 @@ def cmd_tail(a):
 def cmd_verify(a):
     witnesses = cursor_witnesses()  # #3: cursors first, then the ledger (Assay #2308)
     bells = bell_witnesses()
+    posted = posted_witnesses()  # #3 S3: also read before the ledger
     entries = load()
     err = verify_chain(entries)
     if err:
@@ -3684,12 +3768,22 @@ def cmd_verify(a):
     print(f"doorbell witnesses in {bdir}: "
           + (", ".join(sorted(bells)) if bells else "none")
           + ("; " + "; ".join(f"BROKEN: {x}" for x in bell_errs) if bell_errs else ""))
+    post_errs = []
+    for who, w in posted.items():
+        err = w if isinstance(w, str) else posted_error(who, entries, w)
+        if err:
+            post_errs.append(err)
+            if not isinstance(w, str):
+                record_detection("poster-witness", who, w[0], w[1], err, entries)
+    print(f"poster witnesses in {bdir}: "
+          + (", ".join(sorted(posted)) if posted else "none")
+          + ("; " + "; ".join(f"BROKEN: {x}" for x in post_errs) if post_errs else ""))
     dets = detections()
     print(f"detections recorded in {detections_path()}: "
           + (f"{len(dets)}; latest {dets[-1].get('observed_at', '?')} "
              f"{dets[-1].get('check', '?')} by {dets[-1].get('who', '?')}: "
              f"{dets[-1].get('why', '')}" if dets else "none"))
-    if (bad or app_bad or cur_errs or bell_errs or pin_err or v.ignored or v.unconfirmed
+    if (bad or app_bad or cur_errs or bell_errs or post_errs or pin_err or v.ignored or v.unconfirmed
             or (a.strict and (unsigned or v.junk))):
         sys.exit(1)
 

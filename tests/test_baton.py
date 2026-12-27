@@ -509,6 +509,11 @@ class Obligations(BatonCase):
             e["hash"] = b.entry_hash(e)
             prev = e["hash"]
         self.write_ledger(entries)
+        # A ledger written elsewhere: this host's poster witnesses (#3 S3) don't describe it.
+        for r, _, fs in os.walk(self.env["BATON_WITNESS"]):
+            for f in fs:
+                if f.endswith(".posted"):
+                    os.remove(os.path.join(r, f))
         out = self.run_b("verify").stdout
         self.assertIn("chain: intact", out)
         self.assertIn("self-approved GOs: [2]", out)
@@ -635,14 +640,17 @@ class TailWitness(BatonCase):
         with open(self.cursor_file()) as f:
             self.assertEqual(f.read(), before)
 
-    def test_rolling_back_cursor_and_ledger_together_is_not_detected(self):
-        # The documented limit (SPEC, "The tail"): both files live in one trust domain.
+    def test_rolling_back_cursor_and_ledger_together_fools_cursors_not_the_poster(self):
+        # Cursors alone can't see it: both files live in one trust domain (SPEC, "The tail").
+        # #3 S3: the poster's own witness, outside $BATON_HOME, still does.
         self.three_then_read()
         self.write_ledger(self.ledger()[:1])
         with open(self.cursor_file(), "w") as f:
             json.dump({"seq": 1, "hash": self.ledger()[0]["hash"]}, f)
         self.run_b("read", "--as", "assay")
-        self.assertIn("cursors: consistent", self.run_b("verify").stdout)
+        out = self.run_b("verify", ok=False).stdout
+        self.assertIn("cursors: consistent", out)
+        self.assertIn("posted #3", out)
 
 
 class TailWitnessRace(BatonCase):
@@ -845,6 +853,89 @@ class Carried(BatonCase):
                     self.run_b("tail", "-n", "5").stdout,
                     self.run_b("thread", str(b)).stdout):
             self.assertIn("source corrected", out)
+
+
+class PosterWitness(BatonCase):
+    """#3 S3 (Assay #5817): the poster records its own newest entry outside the ledger dir,
+    so a cut of an entry nobody else has seen yet still fails verify."""
+
+    def posted_file(self, who="forge"):
+        d = self.env["BATON_WITNESS"]
+        found = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f == f"{who}.posted"]
+        return found[0] if found else None
+
+    def post3(self):
+        for i in range(3):
+            self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", f"m{i}")
+
+    def test_post_records_the_posters_newest_entry(self):
+        self.post3()
+        with open(self.posted_file()) as f:
+            w = json.load(f)
+        e = self.ledger()
+        self.assertEqual((w["seq"], w["hash"], w["genesis"]), (3, e[2]["hash"], e[0]["hash"][:16]))
+        self.assertIn("poster witnesses", self.run_b("verify").stdout)
+
+    def test_a_cut_of_an_unseen_entry_fails_verify_naming_the_seq(self):
+        # AC (a): nobody read or was rung about #3; only its poster knows it existed.
+        self.post3()
+        self.write_ledger(self.ledger()[:2])
+        v = self.run_b("verify", ok=False)
+        self.assertNotEqual(v.returncode, 0)
+        self.assertIn("forge posted #3", v.stdout)
+        self.assertIn("BROKEN", v.stdout.split("poster witnesses")[1])
+
+    def test_ledger_and_cursors_rolled_back_together_still_fail(self):
+        # AC (b): the witness lives outside $BATON_HOME, so a joint rollback doesn't erase it.
+        self.post3()
+        self.run_b("read", "--as", "assay")
+        self.write_ledger(self.ledger()[:1])
+        cur = os.path.join(self.env["BATON_HOME"], "cursors", "assay.json")
+        with open(cur, "w") as f:
+            json.dump({"seq": 1, "hash": self.ledger()[0]["hash"]}, f)
+        v = self.run_b("verify", ok=False)
+        self.assertNotEqual(v.returncode, 0)
+        self.assertIn("forge posted #3", v.stdout)
+
+    def test_a_rewritten_tail_entry_fails(self):
+        # A valid rewrite: cut the unseen #3, then a different agent posts a new #3.
+        self.post3()
+        self.write_ledger(self.ledger()[:2])
+        self.post("--as", "hallmark", "--to", "assay", "--act", "INFORM", "--text", "other")
+        v = self.run_b("verify", ok=False)
+        self.assertIn("is not the entry forge posted there", v.stdout)
+
+    def test_an_agent_without_a_witness_still_passes(self):
+        # AC (c): the documented residual. A fresh agent (no witness file) proves nothing.
+        self.post3()
+        os.remove(self.posted_file())
+        self.write_ledger(self.ledger()[:2])
+        v = self.run_b("verify")
+        self.assertIn("poster witnesses", v.stdout)
+        self.assertNotIn("BROKEN", v.stdout)
+
+    def test_a_cut_is_recorded_as_a_detection(self):
+        self.post3()
+        self.write_ledger(self.ledger()[:2])
+        self.run_b("verify", ok=False)
+        d = [r for r, _, fs in os.walk(self.env["BATON_WITNESS"]) for f in fs if f == "detections.jsonl"]
+        with open(os.path.join(d[0], "detections.jsonl")) as f:
+            self.assertIn("poster-witness", f.read())
+
+    def test_the_witness_never_goes_down(self):
+        self.post3()
+        self.post("--as", "assay", "--to", "forge", "--act", "INFORM", "--text", "x")
+        with open(self.posted_file()) as f:
+            self.assertEqual(json.load(f)["seq"], 3)
+        with open(self.posted_file("assay")) as f:
+            self.assertEqual(json.load(f)["seq"], 4)
+
+    def test_a_malformed_witness_is_an_error_not_a_reset(self):
+        self.post3()
+        with open(self.posted_file(), "w") as f:
+            f.write("{not json")
+        v = self.run_b("verify", ok=False)
+        self.assertIn("poster witness for forge is malformed", v.stdout)
 
 
 class DoorbellWitness(BatonCase):
@@ -1776,7 +1867,8 @@ class Detections(BatonCase):
         self.assertIn("truncated", r.stderr)
         self.assertEqual(self.run_b("verify", ok=False).returncode, 1)
         d = self.dets()
-        self.assertEqual({x["check"] for x in d}, {"cursor"})
+        # #3 S3: forge's own poster witness catches the same cut.
+        self.assertEqual({x["check"] for x in d}, {"cursor", "poster-witness"})
         self.assertTrue(all(x["rejected_seq"] == 3 and x["rejected_hash"] == full[2]["hash"]
                             for x in d), d)
         self.assertEqual(d[0]["ledger_len"], 2)
