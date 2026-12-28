@@ -1048,6 +1048,8 @@ def validate(e, entries):
         raise BatonError(f"{act} must reply to an entry (--re SEQ)")
     if e.get("re") and not any(x["seq"] == e["re"] for x in entries):
         raise BatonError(f"--re {e['re']} does not exist")
+    if "dispute" in e and act != "CORRECT":
+        raise BatonError("--dispute is only for a CORRECT")
     if act == "CORRECT":  # #17: a correction names exactly the entry it corrects
         target = next(x for x in entries if x["seq"] == e["re"])
         given = e.get("re_hash")
@@ -1057,6 +1059,8 @@ def validate(e, entries):
                              f"(its hash is {target.get('hash', '')[:16]}): the entry you mean "
                              "is in another ledger, or this one was rewritten")
         e["re_hash"] = target["hash"]
+        if "dispute" in e and e["dispute"] is not True:
+            raise BatonError("dispute, if present, must be true")
         if not str(e.get("text") or "").strip():
             raise BatonError("CORRECT needs --text that says what was wrong")
     # #49: a FINDING whose --result already says it all needs no --text.
@@ -1365,11 +1369,16 @@ def correction_states(entries):
     """#17: ``{original seq: state}`` for every entry that has been CORRECTed, where an
     original is the first non-CORRECT entry at the root of a correction chain.
 
-    - ``("corrected", c)``: one standing correction; the same author re-correcting the
-      original amends it (c moves to the newer one).
-    - ``("disputed", a, b)``: a second agent CORRECTed the original while a's correction
-      stood, or CORRECTed a's correction itself. An author CORRECTing their OWN correction
-      is a withdrawal or amendment (D10), never a dispute.
+    A dispute is explicit (Assay #5876): only a CORRECT posted with ``--dispute``
+    (``"dispute": true``) opens one. A plain CORRECT concurs: on a real ledger the common
+    pattern is B correcting A's entry and A conceding with a CORRECT of its own, and reading
+    that as a dispute mislabelled every one of them.
+
+    - ``("corrected", c)``: c is the standing correction. A later plain CORRECT of the
+      original, by anyone, becomes the standing one.
+    - ``("disputed", a, b)``: b, posted with --dispute by another agent, CORRECTed the
+      original while a's correction stood, or CORRECTed a's correction itself. An author
+      CORRECTing their own correction is a withdrawal or amendment (D10), never a dispute.
     - ``("settled", n)``: while disputed, a CORRECT of the original by an agent who wrote
       neither side. After that, n is the standing correction and the same rules apply.
     Only the record's shape is judged here; who may act on what (members, signatures)
@@ -1379,6 +1388,7 @@ def correction_states(entries):
     for c in entries:
         if c["act"] != "CORRECT" or c.get("re") not in by:
             continue
+        disputes = c.get("dispute") is True
         t = by[c["re"]]
         root = t
         while root["act"] == "CORRECT" and root.get("re") in by:
@@ -1387,14 +1397,17 @@ def correction_states(entries):
         if root["act"] == "CORRECT":
             continue  # a chain of CORRECTs with no original: nothing to show it on
         if t["act"] == "CORRECT":  # a correction of a correction
-            if c["from"] != t["from"] and (st is None or st[0] != "disputed"):
+            if disputes and c["from"] != t["from"] and (st is None or st[0] != "disputed"):
                 states[r] = ("disputed", t["seq"], c["seq"])
             continue
         if st is None:
             states[r] = ("corrected", c["seq"])
         elif st[0] in ("corrected", "settled"):
-            states[r] = ((st[0], c["seq"]) if by[st[1]]["from"] == c["from"]
-                         else ("disputed", st[1], c["seq"]))
+            same = by[st[1]]["from"] == c["from"]
+            if disputes and not same:
+                states[r] = ("disputed", st[1], c["seq"])
+            else:
+                states[r] = (st[0] if same else "corrected", c["seq"])
         elif c["from"] not in (by[st[1]]["from"], by[st[2]]["from"]):
             states[r] = ("settled", c["seq"])
     return states
@@ -2863,6 +2876,8 @@ def cmd_post(a):
         e["re"] = a.re
     if getattr(a, "re_hash", None):
         e["re_hash"] = a.re_hash.strip().lower()
+    if getattr(a, "dispute", False):
+        e["dispute"] = True
     if a.severity:
         e["severity"] = a.severity.strip().upper()
     if a.principal or a.principal_said:
@@ -4323,6 +4338,10 @@ def main(argv=None):
     s.add_argument("--re-hash", metavar="HEX",
                    help="CORRECT: the corrected entry's hash (16+ hex); refused if #RE here "
                         "has another hash. Filled in from the ledger when left out (#17)")
+    s.add_argument("--dispute", action="store_true",
+                   help="CORRECT: disagree with the standing correction (or CORRECT it), so "
+                        "the original reads DISPUTED until an agent on neither side settles "
+                        "it. Without it a CORRECT concurs (#17, Assay #5876)")
     s.add_argument("--needs", type=int, metavar="N",
                    help="REQUEST: a joint approval needing N GOs from --approvers (#28)")
     s.add_argument("--approvers", metavar="A,B,C", help="who may approve a --needs REQUEST")

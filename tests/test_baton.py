@@ -979,8 +979,9 @@ class PosterWitness(BatonCase):
         self.assertIn("poster witness for forge is malformed", v.stdout)
 
 class DisputedCorrections(BatonCase):
-    """#17 (Assay #5817): a correction can be wrong too. Two agents' CORRECTs of one entry,
-    or a CORRECT of another agent's CORRECT, leave the original DISPUTED, never CORRECTED."""
+    """#17 (Assay #5817, #5876): a correction can be wrong too. A CORRECT posted with
+    --dispute against another agent's standing correction (or of that correction itself)
+    leaves the original DISPUTED, never CORRECTED. A plain CORRECT concurs."""
     GO_SCOPE = ("--checked", "x", "--not-checked", "y")
 
     def base(self):
@@ -1023,7 +1024,7 @@ class DisputedCorrections(BatonCase):
     def test_two_agents_correcting_one_entry_is_a_dispute(self):
         self.base()
         self.correct("assay", 1)
-        self.correct("hallmark", 1)
+        self.correct("hallmark", 1, "no", "--dispute")
         out = self.show(1)
         self.assertIn("[DISPUTED: #2 vs #3]", out)
         self.assertNotIn("CORRECTED", out)
@@ -1031,7 +1032,7 @@ class DisputedCorrections(BatonCase):
     def test_correcting_another_agents_correction_is_a_dispute(self):
         self.base()
         self.correct("assay", 1)
-        self.correct("forge", 2, "your correction is wrong")
+        self.correct("forge", 2, "your correction is wrong", "--dispute")
         self.assertIn("[DISPUTED: #2 vs #3]", self.show(1))
 
     def test_an_author_amending_their_own_correction_is_not_a_dispute(self):
@@ -1043,11 +1044,37 @@ class DisputedCorrections(BatonCase):
         self.assertIn("[CORRECTED by #3]", out)
         self.assertNotIn("DISPUTED", out)
 
+    # Assay #5876: on dney-bus all four "disputes" 1.27.0 first found were concessions
+    def test_the_author_conceding_with_a_plain_correct_is_not_a_dispute(self):
+        self.base()                                            # 1 by forge
+        self.correct("assay", 1, "the scope is wrong")         # 2
+        self.correct("forge", 1, "Assay #2 is right")          # 3: forge concedes
+        out = self.show(1)
+        self.assertIn("[CORRECTED by #3]", out)
+        self.assertNotIn("DISPUTED", out)
+        self.assertNotIn("unsettled", self.run_b("open", "--as", "forge").stdout)
+
+    def test_a_plain_correct_of_a_correction_concurs(self):
+        self.base()
+        self.correct("assay", 1)
+        self.correct("forge", 2, "use Assay's text verbatim")
+        self.assertNotIn("DISPUTED", self.show(1))
+
+    def test_dispute_is_refused_outside_a_correct(self):
+        r = self.post("--as", "forge", "--to", "assay", "--act", "INFORM", "--text", "x",
+                      "--dispute", ok=False)
+        self.assertIn("only for a CORRECT", r.stderr)
+
+    def test_a_first_correct_with_dispute_just_corrects(self):
+        self.base()
+        self.correct("assay", 1, "no", "--dispute")
+        self.assertIn("[CORRECTED by #2]", self.show(1))
+
     # (c) open lists unsettled disputes
     def test_open_lists_an_unsettled_dispute_to_those_in_it(self):
         self.base()
         self.correct("assay", 1)
-        self.correct("hallmark", 1)
+        self.correct("hallmark", 1, "no", "--dispute")
         self.assertIn("unsettled: #2 vs #3", self.run_b("open", "--as", "forge").stdout)
         self.assertIn("unsettled: #2 vs #3", self.run_b("open", "--as", "hallmark").stdout)
         self.assertNotIn("unsettled", self.run_b("open", "--as", "mira").stdout)
@@ -1056,7 +1083,7 @@ class DisputedCorrections(BatonCase):
     def test_an_agent_on_neither_side_settles_it(self):
         self.base()
         self.correct("assay", 1)
-        self.correct("hallmark", 1)
+        self.correct("hallmark", 1, "no", "--dispute")
         self.correct("assay", 1, "still mine")       # a side repeating keeps it disputed
         self.assertIn("[DISPUTED: #2 vs #3]", self.show(1))
         self.correct("mira", 1, "assay is right")
@@ -1072,7 +1099,7 @@ class DisputedCorrections(BatonCase):
                   "--pipeline", "1", *self.GO_SCOPE)                              # 2
         self.assertEqual(self.run_b("check-go", "2", "--sha", SHA).returncode, 0)
         self.correct("hallmark", 1, "wrong scope")                                # 3
-        self.correct("mira", 1, "scope is fine")                                  # 4
+        self.correct("mira", 1, "scope is fine", "--dispute")                     # 4
         r = self.run_b("check-go", "2", "--sha", SHA, ok=False)
         self.assertEqual(r.returncode, 1)
         self.assertIn("DISPUTED (#3 vs #4)", r.stdout)
